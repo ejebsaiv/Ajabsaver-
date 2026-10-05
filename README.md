@@ -198,7 +198,7 @@ Only deploy this project with Telegram accounts and credentials that you are aut
 
 ## 🛠️ Development Status
 
-**Current version:** `V14.5-fixed18 — Serv00 edition`
+**Current version:** `v14.5.0` (Serv00 edition)
 
 The application is currently kept as a modularized codebase while preserving the existing behavior of the original monolithic version.
 
