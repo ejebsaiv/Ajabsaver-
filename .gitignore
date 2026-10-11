@@ -39,3 +39,11 @@ secrets/
 .idea/
 .DS_Store
 Thumbs.db
+
+*.zip
+__pycache__/
+.env
+*.session
+*.session-journal
+*.db
+secure_vault.enc

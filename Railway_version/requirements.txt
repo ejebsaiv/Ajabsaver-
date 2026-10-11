@@ -1,0 +1,8 @@
+telethon>=1.36
+aiogram>=3.25,<4
+qrcode[pil]
+cryptography>=42
+aiohttp
+# Optional Google Drive backup (service account)
+google-auth>=2.20
+google-api-python-client>=2.100
