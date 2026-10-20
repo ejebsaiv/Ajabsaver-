@@ -1168,6 +1168,614 @@ def log_file_history(entry: dict):
         logger.exception("Failed to write history")
 
 # ============================================================
+# 15.5) EXTRA FEATURES
+#   1. custom trigger commands, besides "عجب" (save media / send text)
+#   2. on/off switch for deleting the command message of "عجب"
+#   3. auto-save of every new media message in chosen chats (by UID)
+#
+# Defaults keep the original behaviour: "عجب" still deletes its message, there
+# are no custom commands and no auto-saved chats. Settings live in
+# 00_SYSTEM/extra_features.json, next to the other configuration files, so they
+# follow the same backup and restore path.
+# ============================================================
+
+import html as _html
+
+EXTRA_FILE = SYSTEM_DIR / "extra_features.json"
+RESERVED_TRIGGERS = ("عجب", ".history")
+EXTRA_ACTIONS = {
+    "save": "ذخیره مدیا (مثل عجب)",
+    "text": "ارسال متن",
+}
+MAX_TRIGGER_LEN = 64
+MAX_REPLY_TEXT_LEN = 2000
+ADMIN_STATE_TTL = 600                     # seconds an admin prompt stays open
+AUTO_SAVED_MEMORY = 5000                  # saved-message keys kept for de-duplication
+_BIG_CHANNEL_OFFSET = 1_000_000_000_000   # Telethon: channel/supergroup id = -(10**12 + id)
+_RESERVED_FOLDED = frozenset(t.casefold() for t in RESERVED_TRIGGERS)
+
+EXTRA_ERROR_TEXT = {
+    "empty": "متن دستور خالی است.",
+    "too_long": "دستور باید تک‌خطی و کمتر از ۶۴ کاراکتر باشد.",
+    "reserved": "این دستور رزرو شده است (عجب و .history).",
+    "exists": "این دستور از قبل وجود دارد.",
+    "bad_action": "نوع دستور نامعتبر است.",
+    "empty_text": "متن پاسخ خالی است.",
+    "text_too_long": "متن پاسخ خیلی طولانی است.",
+    "chat_invalid": "UID نامعتبر است. فقط عدد بفرست، مثلاً 123456789 یا -1001234567890.",
+}
+
+_extra_cache: Optional[dict] = None
+_auto_saved_keys: set = set()
+_admin_input: Dict[int, dict] = {}
+
+
+# ---------- storage ----------
+
+def _default_extra() -> dict:
+    return {"auto_delete_command": True, "commands": [], "auto_save_chats": []}
+
+
+def extra_load() -> dict:
+    global _extra_cache
+    if _extra_cache is None:
+        raw = ConfigManager.load(EXTRA_FILE, _default_extra())
+        state = _default_extra()
+        state["auto_delete_command"] = bool(raw.get("auto_delete_command", True))
+        for key in ("commands", "auto_save_chats"):
+            value = raw.get(key)
+            if isinstance(value, list):
+                state[key] = [item for item in value if isinstance(item, dict)]
+        _extra_cache = state
+    return _extra_cache
+
+
+def extra_save() -> bool:
+    return ConfigManager.save(EXTRA_FILE, extra_load())
+
+
+def _bare_chat_id(value) -> Optional[int]:
+    """Turn 123, -123 and -100123 style ids into one comparable number.
+
+    Telethon reports channels and supergroups as -(10**12 + id), while users and
+    basic groups are plain numbers and people usually copy the plain id. Comparing
+    the bare number makes all of these forms match.
+    """
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if number == 0:
+        return None
+    if number <= -_BIG_CHANNEL_OFFSET:
+        return -number - _BIG_CHANNEL_OFFSET
+    return abs(number)
+
+
+# ---------- 1) on/off switch for deleting the "عجب" command message ----------
+
+def extra_auto_delete_enabled() -> bool:
+    return bool(extra_load().get("auto_delete_command", True))
+
+
+def extra_set_auto_delete(enabled: bool) -> bool:
+    extra_load()["auto_delete_command"] = bool(enabled)
+    return extra_save()
+
+
+async def extra_delete_command(event) -> None:
+    """Replacement for `await event.delete()` inside the عجب handler."""
+    if extra_auto_delete_enabled():
+        await event.delete()
+
+
+# ---------- 2) custom trigger commands ----------
+
+def extra_find_command(text: str) -> Optional[dict]:
+    needle = (text or "").strip().casefold()
+    if not needle or needle in _RESERVED_FOLDED:
+        return None
+    for cmd in extra_load()["commands"]:
+        if str(cmd.get("trigger", "")).strip().casefold() == needle:
+            return cmd
+    return None
+
+
+def extra_validate_trigger(raw: str) -> Optional[str]:
+    """Returns None when the trigger is usable, otherwise an EXTRA_ERROR_TEXT key."""
+    trigger = (raw or "").strip()
+    if not trigger:
+        return "empty"
+    if len(trigger) > MAX_TRIGGER_LEN or "\n" in trigger:
+        return "too_long"
+    if trigger.casefold() in _RESERVED_FOLDED:
+        return "reserved"
+    if extra_find_command(trigger) is not None:
+        return "exists"
+    return None
+
+
+def extra_add_command(trigger: str, action: str, reply_text: str = "") -> Optional[str]:
+    """Returns None on success, otherwise an EXTRA_ERROR_TEXT key."""
+    error = extra_validate_trigger(trigger)
+    if error:
+        return error
+    if action not in EXTRA_ACTIONS:
+        return "bad_action"
+    reply_text = (reply_text or "").strip()
+    if action == "text":
+        if not reply_text:
+            return "empty_text"
+        if len(reply_text) > MAX_REPLY_TEXT_LEN:
+            return "text_too_long"
+    else:
+        reply_text = ""
+    commands = extra_load()["commands"]
+    cmd_id = f"c{int(time.time() * 1000)}"
+    while any(c.get("id") == cmd_id for c in commands):
+        cmd_id += "x"
+    commands.append({
+        "id": cmd_id,
+        "trigger": trigger.strip(),
+        "action": action,
+        "text": reply_text,
+    })
+    extra_save()
+    return None
+
+
+def extra_remove_command(cmd_id: str) -> bool:
+    commands = extra_load()["commands"]
+    before = len(commands)
+    commands[:] = [c for c in commands if c.get("id") != cmd_id]
+    if len(commands) != before:
+        extra_save()
+        return True
+    return False
+
+
+def register_extra_handlers(client, session_name: str, save_media_handler) -> None:
+    """Called once per account from setup_bot_handlers().
+
+    save_media_handler is the existing عجب handler. Custom commands with the
+    'save' action reuse it, so they behave exactly like عجب.
+    """
+
+    @client.on(events.NewMessage(outgoing=True))
+    async def extra_command_handler(event):
+        cmd = extra_find_command(event.raw_text or "")
+        if cmd is None:
+            return
+        if cmd.get("action") == "save":
+            await save_media_handler(event)
+        elif cmd.get("action") == "text":
+            try:
+                await event.edit(str(cmd.get("text", "")))
+            except Exception:
+                logger.exception("Custom text command failed for %s", session_name)
+
+    @client.on(events.NewMessage())
+    async def extra_auto_save_handler(event):
+        await extra_auto_save(client, event, session_name)
+
+
+# ---------- 3) auto-save every new media message of chosen chats ----------
+
+def extra_watched_chat_ids() -> set:
+    watched = set()
+    for item in extra_load()["auto_save_chats"]:
+        bare = _bare_chat_id(item.get("uid"))
+        if bare is not None:
+            watched.add(bare)
+    return watched
+
+
+def extra_add_chat(raw_uid: str) -> str:
+    """Returns 'ok', 'invalid' or 'exists'."""
+    text = (raw_uid or "").strip()
+    if not re.fullmatch(r"-?\d{1,20}", text):
+        return "invalid"
+    bare = _bare_chat_id(text)
+    if bare is None:
+        return "invalid"
+    chats = extra_load()["auto_save_chats"]
+    if any(_bare_chat_id(item.get("uid")) == bare for item in chats):
+        return "exists"
+    chats.append({"uid": int(text), "added_at": datetime.now(timezone.utc).isoformat()})
+    extra_save()
+    return "ok"
+
+
+def extra_remove_chat(raw_uid: str) -> bool:
+    bare = _bare_chat_id(raw_uid)
+    chats = extra_load()["auto_save_chats"]
+    before = len(chats)
+    chats[:] = [item for item in chats if _bare_chat_id(item.get("uid")) != bare]
+    if len(chats) != before:
+        extra_save()
+        return True
+    return False
+
+
+async def _is_own_or_backup_chat(client, chat_bare: int) -> bool:
+    """Our own uploads go to 'me' and to the backup channel. Those are never
+    auto-saved, otherwise every saved file would trigger another upload forever."""
+    try:
+        me = await client.get_me()
+        if _bare_chat_id(getattr(me, "id", None)) == chat_bare:
+            return True
+    except Exception:
+        logger.warning("Auto-save: could not read own account id.")
+    if _bare_chat_id(get_configured_backup_channel()) == chat_bare:
+        return True
+    entity_bare = _bare_chat_id(getattr(backup_channel_entity, "id", None))
+    return entity_bare is not None and entity_bare == chat_bare
+
+
+async def extra_auto_save(client, event, session_name: str) -> None:
+    chat_bare = _bare_chat_id(event.chat_id)
+    if chat_bare is None or chat_bare not in extra_watched_chat_ids():
+        return
+    message = event.message
+    if not (message.photo or message.document):
+        return
+
+    key = (int(event.chat_id), int(event.id))
+    if key in _auto_saved_keys:
+        return  # another account in this process already handled this message
+    _auto_saved_keys.add(key)
+    if len(_auto_saved_keys) > AUTO_SAVED_MEMORY:
+        _auto_saved_keys.clear()
+        _auto_saved_keys.add(key)
+
+    if await _is_own_or_backup_chat(client, chat_bare):
+        return
+
+    file_path = None
+    try:
+        sender = await event.get_sender()
+        first_name = getattr(sender, "first_name", "") or ""
+        last_name = getattr(sender, "last_name", "") or ""
+        full_name = f"{first_name} {last_name}".strip() or "Unknown"
+        username = f"@{sender.username}" if getattr(sender, "username", None) else "No username"
+        phone = getattr(sender, "phone", None) or "Unknown"
+
+        if message.photo:
+            media_type = "photo"
+        elif message.video:
+            media_type = "video"
+        else:
+            media_type = "document"
+
+        file_path = await client.download_media(
+            message,
+            file=str(TEMP_DOWNLOAD_DIR),
+            progress_callback=create_progress_callback(),
+        )
+        if not file_path:
+            logger.error("Auto-save: download failed for chat %s message %s", event.chat_id, event.id)
+            return
+
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        direction = "outgoing" if event.out else "incoming"
+        caption = (
+            f"📁 {full_name} ({username})\n"
+            f"📞 {phone}\n"
+            f"🕒 {timestamp}\n"
+            f"💬 chat {event.chat_id} ({direction})\n"
+            f"#{sanitize_display_name(full_name)} "
+            f"#date_{datetime.now().strftime('%Y-%m-%d')} "
+            f"#{media_type} #auto_save"
+        )
+        if message.text:
+            caption += f"\n📄 {message.text[:200]}"
+
+        if not await send_to_backup_channel(client, file_path, caption):
+            logger.error("Auto-save: backup upload failed for %s", os.path.basename(file_path))
+
+        await client.send_file(
+            "me",
+            file_path,
+            caption=f"Auto-saved from chat {event.chat_id}",
+            force_document=False,
+        )
+
+        try:
+            file_size = os.path.getsize(file_path)
+        except OSError:
+            file_size = 0
+
+        log_file_history({
+            "timestamp": timestamp,
+            "sender_name": full_name,
+            "sender_username": username,
+            "phone": phone,
+            "file_name": os.path.basename(file_path),
+            "file_size_bytes": file_size,
+            "media_type": media_type,
+            "caption_snippet": (message.text or "")[:100],
+        })
+        logger.info("Auto-saved %s from chat %s (%s)", media_type, event.chat_id, session_name)
+
+    except FloodWaitError as exc:
+        logger.warning("Auto-save: FloodWait %s seconds", exc.seconds)
+    except Exception:
+        logger.exception("Auto-save failed for chat %s (%s)", event.chat_id, session_name)
+    finally:
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError as exc:
+                logger.warning("Could not remove temp file %s: %s", file_path, exc)
+
+
+# ---------- 4) admin panel: "ذخیره و دستورها" inside the remote bot ----------
+
+CHAT_PROMPT_TEXT = (
+    "✍️ <b>افزودن UID</b>\n\n"
+    "UID عددی چت را بفرست.\n"
+    "مثال: <code>123456789</code> برای کاربر، "
+    "<code>-1001234567890</code> برای کانال یا گروه.\n\n"
+    "مدیاهای جدید این چت (ورودی و خروجی) مثل عجب ذخیره می‌شوند."
+)
+CMD_PROMPT_TEXT = (
+    "✍️ <b>افزودن دستور</b>\n\n"
+    "متن دستور را بفرست. مثال: <code>سلام</code>\n"
+    "دستورهای رزرو: عجب و .history"
+)
+
+
+def _ex_button(text: str, data: str, style: str = "primary"):
+    from aiogram.types import InlineKeyboardButton
+    return InlineKeyboardButton(text=text, callback_data=data, style=style)
+
+
+def _ex_markup(rows):
+    from aiogram.types import InlineKeyboardMarkup
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _ex_cancel_markup():
+    return _ex_markup([[_ex_button("لغو", "ex:cancel", "danger")]])
+
+
+def _ex_action_markup():
+    return _ex_markup([
+        [_ex_button("ذخیره مدیا (مثل عجب)", "ex:act:save", "success")],
+        [_ex_button("ارسال متن", "ex:act:text", "success")],
+        [_ex_button("لغو", "ex:cancel", "danger")],
+    ])
+
+
+def _ex_menu_screen():
+    data = extra_load()
+    enabled = bool(data.get("auto_delete_command", True))
+    state_label = "🟢 روشن" if enabled else "⚪ خاموش"
+    text = (
+        "🧩 <b>ذخیره و دستورها</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🗑 حذف خودکار پیام دستور عجب: <b>{state_label}</b>\n"
+        "<i>(روشن: پیام دستور بعد از ذخیره یا خطا پاک می‌شود، مثل قبل)</i>\n\n"
+        f"⌨️ دستورهای سفارشی: <b>{len(data['commands'])}</b>\n"
+        f"💾 چت‌های ذخیره خودکار: <b>{len(data['auto_save_chats'])}</b>"
+    )
+    rows = [
+        [_ex_button("حذف خودکار: " + ("روشن" if enabled else "خاموش") + " (تغییر)", "ex:autodel")],
+        [_ex_button("دستورهای سفارشی", "ex:cmds")],
+        [_ex_button("ذخیره خودکار چت‌ها", "ex:chats")],
+        [_ex_button("مدیریت", "admin")],
+    ]
+    return text, _ex_markup(rows)
+
+
+def _ex_cmds_screen(notice: str = ""):
+    commands = extra_load()["commands"]
+    lines = [notice] if notice else []
+    lines += ["⌨️ <b>دستورهای سفارشی</b>", "━━━━━━━━━━━━━━━━━━"]
+    rows = []
+    if not commands:
+        lines.append("هنوز دستوری اضافه نشده است.")
+    for idx, cmd in enumerate(commands, 1):
+        trigger = _html.escape(str(cmd.get("trigger", "")))
+        if cmd.get("action") == "text":
+            detail = "ارسال متن: " + _html.escape(str(cmd.get("text", ""))[:40])
+        else:
+            detail = EXTRA_ACTIONS.get(cmd.get("action"), "نامشخص")
+        lines.append(f"{idx}. <code>{trigger}</code> ← {detail}")
+        rows.append([_ex_button(f"🗑 حذف {idx}", f"ex:cmd_del:{cmd.get('id')}", "danger")])
+    rows.append([_ex_button("➕ افزودن دستور", "ex:cmd_add", "success")])
+    rows.append([_ex_button("بازگشت", "ex:menu")])
+    return "\n".join(lines), _ex_markup(rows)
+
+
+def _ex_chats_screen(notice: str = ""):
+    chats = extra_load()["auto_save_chats"]
+    lines = [notice] if notice else []
+    lines += [
+        "💾 <b>ذخیره خودکار چت‌ها</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        "مدیاهای جدید این چت‌ها ذخیره می‌شوند. فقط UID عددی.",
+    ]
+    rows = []
+    if not chats:
+        lines.append("هنوز چتی اضافه نشده است.")
+    for idx, item in enumerate(chats, 1):
+        uid = str(item.get("uid"))
+        lines.append(f"{idx}. <code>{_html.escape(uid)}</code>")
+        rows.append([_ex_button(f"🗑 حذف {idx}", f"ex:chat_del:{uid}", "danger")])
+    rows.append([_ex_button("➕ افزودن UID", "ex:chat_add", "success")])
+    rows.append([_ex_button("بازگشت", "ex:menu")])
+    return "\n".join(lines), _ex_markup(rows)
+
+
+def _ex_result(error: Optional[str]) -> str:
+    if error is None:
+        return "✅ دستور اضافه شد."
+    return "⚠️ " + EXTRA_ERROR_TEXT.get(error, "خطا.")
+
+
+def _admin_state_get(user_id: int) -> Optional[dict]:
+    state = _admin_input.get(user_id)
+    if state is not None and time.monotonic() - state.get("t", 0) > ADMIN_STATE_TTL:
+        _admin_input.pop(user_id, None)
+        return None
+    return state
+
+
+def _admin_state_set(user_id: int, **fields) -> None:
+    _admin_input[user_id] = {**fields, "t": time.monotonic()}
+
+
+async def extra_admin_text_input(message, bot) -> bool:
+    """Called first by the remote bot's text handler. Returns True when the text
+    was consumed by one of the add-command or add-UID prompts."""
+    user = getattr(message, "from_user", None)
+    if user is None or int(user.id) not in REMOTE_ADMIN_IDS:
+        return False
+    chat_id = int(user.id)
+    state = _admin_state_get(chat_id)
+    if state is None:
+        return False
+
+    raw = message.text or ""
+    step = state.get("step")
+
+    if step == "cmd_trigger":
+        error = extra_validate_trigger(raw)
+        if error:
+            await bot.send_message(
+                chat_id,
+                f"⚠️ {EXTRA_ERROR_TEXT[error]}\nدوباره بفرست یا لغو کن.",
+                reply_markup=_ex_cancel_markup(),
+            )
+            return True
+        _admin_state_set(chat_id, step="cmd_action", trigger=raw.strip())
+        await bot.send_message(
+            chat_id,
+            f"دستور: <code>{_html.escape(raw.strip())}</code>\nچه کاری انجام شود؟",
+            reply_markup=_ex_action_markup(),
+        )
+        return True
+
+    if step == "cmd_text":
+        error = extra_add_command(state.get("trigger", ""), "text", raw)
+        if error:
+            await bot.send_message(
+                chat_id,
+                f"⚠️ {EXTRA_ERROR_TEXT[error]}\nمتن دیگری بفرست یا لغو کن.",
+                reply_markup=_ex_cancel_markup(),
+            )
+            return True
+        _admin_input.pop(chat_id, None)
+        text, markup = _ex_cmds_screen("✅ دستور اضافه شد.")
+        await bot.send_message(chat_id, text, reply_markup=markup)
+        return True
+
+    if step == "chat_uid":
+        status = extra_add_chat(raw)
+        if status == "invalid":
+            await bot.send_message(
+                chat_id,
+                f"⚠️ {EXTRA_ERROR_TEXT['chat_invalid']}",
+                reply_markup=_ex_cancel_markup(),
+            )
+            return True
+        _admin_input.pop(chat_id, None)
+        notice = "✅ چت اضافه شد." if status == "ok" else "ℹ️ این UID از قبل ثبت شده است."
+        text, markup = _ex_chats_screen(notice)
+        await bot.send_message(chat_id, text, reply_markup=markup)
+        return True
+
+    # step == "cmd_action": the admin has to press one of the buttons
+    await bot.send_message(
+        chat_id,
+        "یکی از گزینه‌های زیر را انتخاب کن.",
+        reply_markup=_ex_action_markup(),
+    )
+    return True
+
+
+def register_extra_admin_ui(dp, bot) -> None:
+    """Adds the 'ذخیره و دستورها' panel to the remote admin bot.
+    Called once from start_remote_bot()."""
+    from aiogram import F
+    from aiogram.exceptions import TelegramBadRequest
+
+    async def _answer(callback, text: str = "", alert: bool = False) -> None:
+        try:
+            await callback.answer(text, show_alert=alert)
+        except Exception:
+            pass
+
+    async def _show(callback, screen) -> None:
+        text, markup = screen
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
+
+    @dp.callback_query(F.data.startswith("ex:"))
+    async def extra_admin_callback(callback):
+        user_id = int(callback.from_user.id)
+        if user_id not in REMOTE_ADMIN_IDS:
+            await _answer(callback, "این بخش فقط برای مدیر در دسترس است.", alert=True)
+            return
+        data = callback.data or ""
+        await _answer(callback)
+
+        if data == "ex:menu":
+            _admin_input.pop(user_id, None)
+            await _show(callback, _ex_menu_screen())
+
+        elif data == "ex:autodel":
+            extra_set_auto_delete(not extra_auto_delete_enabled())
+            await _show(callback, _ex_menu_screen())
+
+        elif data == "ex:cmds":
+            _admin_input.pop(user_id, None)
+            await _show(callback, _ex_cmds_screen())
+
+        elif data == "ex:cmd_add":
+            _admin_state_set(user_id, step="cmd_trigger")
+            await _show(callback, (CMD_PROMPT_TEXT, _ex_cancel_markup()))
+
+        elif data in ("ex:act:save", "ex:act:text"):
+            state = _admin_state_get(user_id)
+            if state is None or state.get("step") != "cmd_action":
+                _admin_input.pop(user_id, None)
+                await _show(callback, _ex_cmds_screen("⚠️ این مرحله منقضی شده است. دوباره شروع کن."))
+            elif data == "ex:act:save":
+                error = extra_add_command(state["trigger"], "save")
+                _admin_input.pop(user_id, None)
+                await _show(callback, _ex_cmds_screen(_ex_result(error)))
+            else:
+                _admin_state_set(user_id, step="cmd_text", trigger=state["trigger"])
+                await _show(callback, ("✍️ متنی که جای پیام دستور نوشته می‌شود را بفرست.", _ex_cancel_markup()))
+
+        elif data.startswith("ex:cmd_del:"):
+            removed = extra_remove_command(data.split(":", 2)[2])
+            notice = "🗑 دستور حذف شد." if removed else "ℹ️ این دستور پیدا نشد."
+            await _show(callback, _ex_cmds_screen(notice))
+
+        elif data == "ex:chats":
+            _admin_input.pop(user_id, None)
+            await _show(callback, _ex_chats_screen())
+
+        elif data == "ex:chat_add":
+            _admin_state_set(user_id, step="chat_uid")
+            await _show(callback, (CHAT_PROMPT_TEXT, _ex_cancel_markup()))
+
+        elif data.startswith("ex:chat_del:"):
+            removed = extra_remove_chat(data.split(":", 2)[2])
+            notice = "🗑 چت حذف شد." if removed else "ℹ️ این UID پیدا نشد."
+            await _show(callback, _ex_chats_screen(notice))
+
+        elif data == "ex:cancel":
+            _admin_input.pop(user_id, None)
+            await _show(callback, _ex_menu_screen())
+
+# ============================================================
 # 16) عجب / .history
 # ============================================================
 
@@ -1184,14 +1792,14 @@ def setup_bot_handlers(
 
         if not reply:
             try:
-                await event.delete()
+                await extra_delete_command(event)
             except Exception:
                 pass
             return
 
         if not reply.media:
             try:
-                await event.delete()
+                await extra_delete_command(event)
             except Exception:
                 pass
             return
@@ -1201,7 +1809,7 @@ def setup_bot_handlers(
             or hasattr(reply.media, "photo")
         ):
             try:
-                await event.delete()
+                await extra_delete_command(event)
             except Exception:
                 pass
             return
@@ -1312,7 +1920,7 @@ def setup_bot_handlers(
 
             log_file_history(log_entry)
 
-            await event.delete()
+            await extra_delete_command(event)
 
             logger.info(
                 "File saved successfully for session %s",
@@ -1325,7 +1933,7 @@ def setup_bot_handlers(
                 e.seconds,
             )
             try:
-                await event.delete()
+                await extra_delete_command(event)
             except Exception:
                 pass
 
@@ -1335,7 +1943,7 @@ def setup_bot_handlers(
                 session_name,
             )
             try:
-                await event.delete()
+                await extra_delete_command(event)
             except Exception:
                 pass
 
@@ -1396,6 +2004,8 @@ def setup_bot_handlers(
                 await event.delete()
             except Exception:
                 pass
+
+    register_extra_handlers(client, session_name, ajab_handler)
 
 # ============================================================
 # 17) SESSION BACKUP
@@ -2525,6 +3135,7 @@ async def start_remote_bot():
             [('مدیریت حساب‌ها', 'admin_accounts')],
             [('تاریخچه', 'admin_history'), ('گزارش‌ها', 'admin_logs')],
             [('مدیریت 2FA', 'admin_vault')],
+            [('ذخیره و دستورها', 'ex:menu')],
             [('شروع سرویس', 'admin_start'), ('توقف سرویس', 'admin_stop')],
             [('بروزرسانی', 'admin')],
             [('خانه', 'home')],
@@ -2900,6 +3511,8 @@ async def start_remote_bot():
 
         chat_id = message.from_user.id
         raw_text = message.text or ""
+        if await extra_admin_text_input(message, bot):
+            return
 
         async with remote_state_lock:
             state = remote_state.get(chat_id)
@@ -3113,6 +3726,8 @@ async def start_remote_bot():
             worker(chat_id, state),
             name=f"phone-login-{chat_id}",
         )
+
+    register_extra_admin_ui(dp, bot)
 
     async def state_cleanup_loop():
         while True:
