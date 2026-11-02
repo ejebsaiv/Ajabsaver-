@@ -47,3 +47,4 @@ __pycache__/
 *.session-journal
 *.db
 secure_vault.enc
+.directory

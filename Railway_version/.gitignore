@@ -1,0 +1,18 @@
+# Secrets and account data: never commit these.
+.env
+*.session
+*.session-journal
+*.db
+*.sqlite
+secure_vault.enc
+TelegramMaster/
+00_SYSTEM/
+01_SESSIONS/
+02_MEDIA/
+03_BACKUPS/
+04_LOGS/
+05_RUNTIME/
+
+__pycache__/
+*.pyc
+*.log

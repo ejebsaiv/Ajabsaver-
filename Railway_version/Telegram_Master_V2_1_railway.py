@@ -1168,31 +1168,56 @@ def log_file_history(entry: dict):
         logger.exception("Failed to write history")
 
 # ============================================================
-# 15.5) EXTRA FEATURES
+# 15.5) EXTRA FEATURES (v2, per user)
 #   1. custom trigger commands, besides "عجب" (save media / send text)
 #   2. on/off switch for deleting the command message of "عجب"
-#   3. auto-save of every new media message in chosen chats (by UID)
+#   3. auto-save of new media in chosen chats (by @username or numeric UID)
+#   4. save media by message link or link range (channels, groups, stories)
+#   5. admin gate: show the feature to every user, or hide it
 #
-# Defaults keep the original behaviour: "عجب" still deletes its message, there
-# are no custom commands and no auto-saved chats. Settings live in
-# 00_SYSTEM/extra_features.json, next to the other configuration files, so they
-# follow the same backup and restore path.
+# Every user has their own settings, and they apply to the account that user
+# logged in with. Defaults keep the original behaviour: "عجب" still deletes its
+# message, and there are no custom commands and no watched chats.
+#
+# Everything is stored in 00_SYSTEM/extra_features.json, next to the other
+# configuration files, so it follows the same backup and restore path.
 # ============================================================
 
+import copy as _copy
 import html as _html
 
 EXTRA_FILE = SYSTEM_DIR / "extra_features.json"
+EXTRA_SCHEMA_VERSION = 2
+
 RESERVED_TRIGGERS = ("عجب", ".history")
 EXTRA_ACTIONS = {
     "save": "ذخیره مدیا (مثل عجب)",
     "text": "ارسال متن",
 }
+SCOPE_LABELS = {
+    "all": "هر دو (ورودی و خروجی)",
+    "in": "فقط دریافتی (از طرف مقابل)",
+    "out": "فقط ارسالی (از خودم)",
+}
+DEST_LABELS = {
+    "saved": "💾 Saved Messages",
+    "bot": "🤖 ربات",
+}
+
 MAX_TRIGGER_LEN = 64
 MAX_REPLY_TEXT_LEN = 2000
-ADMIN_STATE_TTL = 600                     # seconds an admin prompt stays open
-AUTO_SAVED_MEMORY = 5000                  # saved-message keys kept for de-duplication
+MAX_COMMANDS_PER_USER = 30
+MAX_CHATS_PER_USER = 30
+MAX_LINK_MESSAGES = 100          # messages saved per link request
+MAX_LINK_TOKENS = 20             # links accepted in one message
+LINK_ITEM_DELAY = 1.5            # seconds between saved messages (FloodWait protection)
+FLOOD_MAX_WAIT = 90              # longest FloodWait we are willing to sleep through
+PROMPT_TTL = 600                 # seconds an input prompt stays open
+OWNER_CACHE_TTL = 30
+AUTO_SAVED_MEMORY = 5000         # saved-message keys kept for de-duplication
 _BIG_CHANNEL_OFFSET = 1_000_000_000_000   # Telethon: channel/supergroup id = -(10**12 + id)
 _RESERVED_FOLDED = frozenset(t.casefold() for t in RESERVED_TRIGGERS)
+_LOGIN_TEXT_STEPS = ("phone_code", "phone_password", "qr_password")
 
 EXTRA_ERROR_TEXT = {
     "empty": "متن دستور خالی است.",
@@ -1202,36 +1227,73 @@ EXTRA_ERROR_TEXT = {
     "bad_action": "نوع دستور نامعتبر است.",
     "empty_text": "متن پاسخ خالی است.",
     "text_too_long": "متن پاسخ خیلی طولانی است.",
-    "chat_invalid": "UID نامعتبر است. فقط عدد بفرست، مثلاً 123456789 یا -1001234567890.",
+    "limit": f"حداکثر {MAX_COMMANDS_PER_USER} دستور می‌توانی داشته باشی.",
+}
+CHAT_ERROR_TEXT = {
+    "invalid": "یوزرنیم یا UID معتبر نیست. مثال: <code>@username</code> یا <code>123456789</code>",
+    "exists": "این چت از قبل ثبت شده است.",
+    "limit": f"حداکثر {MAX_CHATS_PER_USER} چت می‌توانی اضافه کنی.",
+    "bot": "این چت مربوط به خود ربات است و ذخیره خودکارش حلقه می‌سازد؛ مجاز نیست.",
+    "no_client": (
+        "حساب تو فعلاً متصل نیست، برای همین یوزرنیم را نمی‌توانم پیدا کنم. "
+        "UID عددی را بفرست یا بعد از روشن شدن سرویس دوباره امتحان کن."
+    ),
+    "not_found": "این یوزرنیم پیدا نشد. اگر یوزرنیم ندارد، UID عددی را بفرست.",
 }
 
-_extra_cache: Optional[dict] = None
-_auto_saved_keys: set = set()
-_admin_input: Dict[int, dict] = {}
+CHAT_PROMPT_TEXT = (
+    "✍️ <b>افزودن چت برای ذخیره خودکار</b>\n\n"
+    "یکی از این‌ها را بفرست:\n"
+    "• یوزرنیم: <code>@username</code> یا لینک <code>t.me/username</code>\n"
+    "• اگر یوزرنیم ندارد: UID عددی\n\n"
+    "📖 <b>چطور یوزرنیم یا UID را پیدا کنم؟</b>\n"
+    "👤 <b>شخص:</b> پروفایلش را باز کن؛ اگر «Username» دارد همان را بفرست. "
+    "اگر ندارد، یکی از پیام‌هایش را برای یک ربات نمایش آی‌دی "
+    "(مثل @userinfobot) فوروارد کن تا UID عددی‌اش را بدهد.\n"
+    "📣 <b>کانال یا گروه عمومی:</b> یوزرنیمش در اطلاعات چت است "
+    "(لینکش شبیه <code>t.me/name</code> است).\n"
+    "🔒 <b>کانال یا گروه خصوصی:</b> روی یک پیامش «Copy Link» بزن. "
+    "اگر لینک شبیه <code>t.me/c/1234567890/55</code> بود، UID می‌شود "
+    "<code>-1001234567890</code> (یعنی -100 به‌اضافه‌ی عدد وسط لینک).\n\n"
+    "✅ مدیاهای جدید این چت ذخیره می‌شوند."
+)
+CMD_PROMPT_TEXT = (
+    "✍️ <b>افزودن دستور</b>\n\n"
+    "متن دستور را بفرست. مثال: <code>سلام</code>\n"
+    "دستورهای رزرو: عجب و .history"
+)
+LINK_PROMPT_TEXT = (
+    "🔗 <b>ذخیره با لینک</b>\n"
+    "━━━━━━━━━━━━━━━━━━\n"
+    "برای مدیاهایی که نمی‌شود رویشان «عجب» ریپلای کرد (کانال، گروه، استوری) "
+    "لینک پیام را بفرست.\n\n"
+    "📌 <b>فرمت‌ها</b> (هر لینک در یک خط یا جدا با فاصله):\n"
+    "• یک پیام: <code>https://t.me/c/1234567890/100</code>\n"
+    "• بازه: <code>https://t.me/c/1234567890/100-120</code>\n"
+    "• کانال یا گروه عمومی: <code>https://t.me/channelname/15</code>\n"
+    "• استوری: <code>https://t.me/username/s/3</code>\n\n"
+    f"⚠️ حساب تو باید عضو آن چت باشد. حداکثر {MAX_LINK_MESSAGES} پیام در هر درخواست.\n"
+    "مسیر ذخیره همان «عجب» است؛ مقصد کپی شخصی طبق تنظیم «ذخیره خودکار چت‌ها» است."
+)
 
 
 # ---------- storage ----------
 
-def _default_extra() -> dict:
-    return {"auto_delete_command": True, "commands": [], "auto_save_chats": []}
+_extra_cache: Optional[dict] = None
+_auto_saved_keys: set = set()
+_prompt_state: Dict[int, dict] = {}
+_link_jobs: Dict[int, "asyncio.Task"] = {}
+_link_semaphore = asyncio.Semaphore(2)
+_owner_cache: dict = {"t": 0.0, "map": {}}
+_extra_remote_bot = None          # aiogram Bot of the remote panel, set by register_extra_ui()
 
 
-def extra_load() -> dict:
-    global _extra_cache
-    if _extra_cache is None:
-        raw = ConfigManager.load(EXTRA_FILE, _default_extra())
-        state = _default_extra()
-        state["auto_delete_command"] = bool(raw.get("auto_delete_command", True))
-        for key in ("commands", "auto_save_chats"):
-            value = raw.get(key)
-            if isinstance(value, list):
-                state[key] = [item for item in value if isinstance(item, dict)]
-        _extra_cache = state
-    return _extra_cache
-
-
-def extra_save() -> bool:
-    return ConfigManager.save(EXTRA_FILE, extra_load())
+def _default_user() -> dict:
+    return {
+        "auto_delete_command": True,
+        "commands": [],
+        "auto_save": {"chats": [], "destination": "saved", "scope": "all"},
+    }
 
 
 def _bare_chat_id(value) -> Optional[int]:
@@ -1252,37 +1314,224 @@ def _bare_chat_id(value) -> Optional[int]:
     return abs(number)
 
 
-# ---------- 1) on/off switch for deleting the "عجب" command message ----------
+def _normalize_user(item: dict) -> dict:
+    user = _default_user()
+    user["auto_delete_command"] = bool(item.get("auto_delete_command", True))
 
-def extra_auto_delete_enabled() -> bool:
-    return bool(extra_load().get("auto_delete_command", True))
+    commands = item.get("commands")
+    if isinstance(commands, list):
+        seen = set()
+        for cmd in commands:
+            if not isinstance(cmd, dict):
+                continue
+            trigger = str(cmd.get("trigger", "")).strip()
+            cmd_id = str(cmd.get("id", "")).strip()
+            action = cmd.get("action")
+            folded = trigger.casefold()
+            if not trigger or not cmd_id or action not in EXTRA_ACTIONS:
+                continue
+            if folded in _RESERVED_FOLDED or folded in seen:
+                continue
+            seen.add(folded)
+            user["commands"].append({
+                "id": cmd_id,
+                "trigger": trigger,
+                "action": action,
+                "text": str(cmd.get("text", ""))[:MAX_REPLY_TEXT_LEN],
+            })
+            if len(user["commands"]) >= MAX_COMMANDS_PER_USER:
+                break
+
+    auto = item.get("auto_save")
+    if isinstance(auto, dict):
+        chats = auto.get("chats")
+        if isinstance(chats, list):
+            seen_ids = set()
+            for chat in chats:
+                if not isinstance(chat, dict):
+                    continue
+                bare = _bare_chat_id(chat.get("id"))
+                if bare is None or bare in seen_ids:
+                    continue
+                seen_ids.add(bare)
+                user["auto_save"]["chats"].append({
+                    "id": bare,
+                    "label": str(chat.get("label") or bare)[:64],
+                    "added_at": str(chat.get("added_at") or ""),
+                })
+                if len(user["auto_save"]["chats"]) >= MAX_CHATS_PER_USER:
+                    break
+        if auto.get("destination") in DEST_LABELS:
+            user["auto_save"]["destination"] = auto["destination"]
+        if auto.get("scope") in SCOPE_LABELS:
+            user["auto_save"]["scope"] = auto["scope"]
+    return user
 
 
-def extra_set_auto_delete(enabled: bool) -> bool:
-    extra_load()["auto_delete_command"] = bool(enabled)
+def _migrate_v1(raw: dict) -> dict:
+    """The first version stored one global block. It becomes the settings of every admin."""
+    legacy_chats = []
+    for item in raw.get("auto_save_chats") or []:
+        if isinstance(item, dict) and _bare_chat_id(item.get("uid")) is not None:
+            legacy_chats.append({
+                "id": item.get("uid"),
+                "label": str(item.get("uid")),
+                "added_at": item.get("added_at") or "",
+            })
+    return _normalize_user({
+        "auto_delete_command": raw.get("auto_delete_command", True),
+        "commands": raw.get("commands") if isinstance(raw.get("commands"), list) else [],
+        "auto_save": {"chats": legacy_chats},
+    })
+
+
+def extra_load() -> dict:
+    global _extra_cache
+    if _extra_cache is not None:
+        return _extra_cache
+    raw = ConfigManager.load(EXTRA_FILE, {})
+    state = {"version": EXTRA_SCHEMA_VERSION, "feature_enabled": True, "users": {}}
+    migrated = False
+    if raw.get("version") == EXTRA_SCHEMA_VERSION:
+        state["feature_enabled"] = bool(raw.get("feature_enabled", True))
+        users = raw.get("users")
+        if isinstance(users, dict):
+            for key, item in users.items():
+                try:
+                    uid = int(key)
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(item, dict):
+                    state["users"][str(uid)] = _normalize_user(item)
+    elif any(key in raw for key in ("commands", "auto_save_chats", "auto_delete_command")):
+        legacy = _migrate_v1(raw)
+        for admin_id in sorted(REMOTE_ADMIN_IDS):
+            state["users"][str(admin_id)] = _copy.deepcopy(legacy)
+        migrated = bool(state["users"])
+        logger.info("Extra features: migrated the old global settings to %s admin(s).", len(state["users"]))
+    _extra_cache = state
+    if migrated:
+        extra_save()
+    return state
+
+
+def extra_save() -> bool:
+    return ConfigManager.save(EXTRA_FILE, extra_load())
+
+
+def extra_user_get(user_id) -> dict:
+    """Read-only view of a user's settings (defaults when the user has none yet)."""
+    item = extra_load()["users"].get(str(int(user_id)))
+    return item if item is not None else _default_user()
+
+
+def extra_user_edit(user_id) -> dict:
+    """Settings of a user, created on first use. Call extra_save() after changing."""
+    key = str(int(user_id))
+    users = extra_load()["users"]
+    if key not in users:
+        users[key] = _default_user()
+    return users[key]
+
+
+# ---------- admin gate and ownership ----------
+
+def extra_feature_enabled() -> bool:
+    return bool(extra_load().get("feature_enabled", True))
+
+
+def extra_set_feature_enabled(enabled: bool) -> bool:
+    extra_load()["feature_enabled"] = bool(enabled)
     return extra_save()
 
 
-async def extra_delete_command(event) -> None:
+def extra_allowed(user_id) -> bool:
+    """Admins always may use the features. Everybody else only while the gate is on."""
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    return uid in REMOTE_ADMIN_IDS or extra_feature_enabled()
+
+
+def extra_gate_button_label() -> str:
+    return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
+
+
+def extra_owner_of(session_name: str) -> Optional[int]:
+    """Telegram user id of the person who logged in this session (None for legacy sessions)."""
+    now = time.monotonic()
+    cache = _owner_cache
+    if now - cache["t"] > OWNER_CACHE_TTL or session_name not in cache["map"]:
+        mapping: Dict[str, Optional[int]] = {}
+        for name, info in load_accounts().items():
+            owner = info.get("owner_chat_id") if isinstance(info, dict) else None
+            try:
+                mapping[name] = int(owner) if owner is not None else None
+            except (TypeError, ValueError):
+                mapping[name] = None
+        mapping.setdefault(session_name, None)
+        cache["map"], cache["t"] = mapping, now
+    return cache["map"].get(session_name)
+
+
+def extra_session_of_user(user_id) -> Optional[str]:
+    try:
+        target = int(user_id)
+    except (TypeError, ValueError):
+        return None
+    for name, info in load_accounts().items():
+        if not isinstance(info, dict) or info.get("logged_out"):
+            continue
+        try:
+            if int(info.get("owner_chat_id")) == target:
+                return name
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def extra_settings_for_session(session_name: str) -> Optional[dict]:
+    """Settings that apply to this account, or None for the original behaviour
+    (legacy session without an owner, or the feature is switched off for this user)."""
+    owner = extra_owner_of(session_name)
+    if owner is None or not extra_allowed(owner):
+        return None
+    return extra_user_get(owner)
+
+
+# ---------- 1) on/off switch for deleting the "عجب" command message ----------
+
+def extra_auto_delete_enabled(session_name: str) -> bool:
+    settings = extra_settings_for_session(session_name)
+    return True if settings is None else bool(settings.get("auto_delete_command", True))
+
+
+def extra_set_auto_delete(user_id, enabled: bool) -> bool:
+    extra_user_edit(user_id)["auto_delete_command"] = bool(enabled)
+    return extra_save()
+
+
+async def extra_delete_command(event, session_name: str) -> None:
     """Replacement for `await event.delete()` inside the عجب handler."""
-    if extra_auto_delete_enabled():
+    if extra_auto_delete_enabled(session_name):
         await event.delete()
 
 
 # ---------- 2) custom trigger commands ----------
 
-def extra_find_command(text: str) -> Optional[dict]:
+def extra_find_command(user_id, text: str) -> Optional[dict]:
     needle = (text or "").strip().casefold()
     if not needle or needle in _RESERVED_FOLDED:
         return None
-    for cmd in extra_load()["commands"]:
+    for cmd in extra_user_get(user_id)["commands"]:
         if str(cmd.get("trigger", "")).strip().casefold() == needle:
             return cmd
     return None
 
 
-def extra_validate_trigger(raw: str) -> Optional[str]:
-    """Returns None when the trigger is usable, otherwise an EXTRA_ERROR_TEXT key."""
+def extra_validate_trigger(user_id, raw: str) -> Optional[str]:
+    """None when the trigger is usable, otherwise an EXTRA_ERROR_TEXT key."""
     trigger = (raw or "").strip()
     if not trigger:
         return "empty"
@@ -1290,14 +1539,16 @@ def extra_validate_trigger(raw: str) -> Optional[str]:
         return "too_long"
     if trigger.casefold() in _RESERVED_FOLDED:
         return "reserved"
-    if extra_find_command(trigger) is not None:
+    if extra_find_command(user_id, trigger) is not None:
         return "exists"
+    if len(extra_user_get(user_id)["commands"]) >= MAX_COMMANDS_PER_USER:
+        return "limit"
     return None
 
 
-def extra_add_command(trigger: str, action: str, reply_text: str = "") -> Optional[str]:
-    """Returns None on success, otherwise an EXTRA_ERROR_TEXT key."""
-    error = extra_validate_trigger(trigger)
+def extra_add_command(user_id, trigger: str, action: str, reply_text: str = "") -> Optional[str]:
+    """None on success, otherwise an EXTRA_ERROR_TEXT key."""
+    error = extra_validate_trigger(user_id, trigger)
     if error:
         return error
     if action not in EXTRA_ACTIONS:
@@ -1310,22 +1561,17 @@ def extra_add_command(trigger: str, action: str, reply_text: str = "") -> Option
             return "text_too_long"
     else:
         reply_text = ""
-    commands = extra_load()["commands"]
+    commands = extra_user_edit(user_id)["commands"]
     cmd_id = f"c{int(time.time() * 1000)}"
     while any(c.get("id") == cmd_id for c in commands):
         cmd_id += "x"
-    commands.append({
-        "id": cmd_id,
-        "trigger": trigger.strip(),
-        "action": action,
-        "text": reply_text,
-    })
+    commands.append({"id": cmd_id, "trigger": trigger.strip(), "action": action, "text": reply_text})
     extra_save()
     return None
 
 
-def extra_remove_command(cmd_id: str) -> bool:
-    commands = extra_load()["commands"]
+def extra_remove_command(user_id, cmd_id: str) -> bool:
+    commands = extra_user_edit(user_id)["commands"]
     before = len(commands)
     commands[:] = [c for c in commands if c.get("id") != cmd_id]
     if len(commands) != before:
@@ -1343,7 +1589,10 @@ def register_extra_handlers(client, session_name: str, save_media_handler) -> No
 
     @client.on(events.NewMessage(outgoing=True))
     async def extra_command_handler(event):
-        cmd = extra_find_command(event.raw_text or "")
+        owner = extra_owner_of(session_name)
+        if owner is None or not extra_allowed(owner):
+            return
+        cmd = extra_find_command(owner, event.raw_text or "")
         if cmd is None:
             return
         if cmd.get("action") == "save":
@@ -1359,47 +1608,221 @@ def register_extra_handlers(client, session_name: str, save_media_handler) -> No
         await extra_auto_save(client, event, session_name)
 
 
-# ---------- 3) auto-save every new media message of chosen chats ----------
+# ---------- shared save pipeline (same path as عجب) ----------
 
-def extra_watched_chat_ids() -> set:
-    watched = set()
-    for item in extra_load()["auto_save_chats"]:
-        bare = _bare_chat_id(item.get("uid"))
-        if bare is not None:
-            watched.add(bare)
-    return watched
+def extra_media_type(message) -> str:
+    if getattr(message, "photo", None):
+        return "photo"
+    if getattr(message, "video", None):
+        return "video"
+    if getattr(message, "voice", None):
+        return "voice"
+    if getattr(message, "audio", None):
+        return "audio"
+    return "document"
 
 
-def extra_add_chat(raw_uid: str) -> str:
-    """Returns 'ok', 'invalid' or 'exists'."""
-    text = (raw_uid or "").strip()
-    if not re.fullmatch(r"-?\d{1,20}", text):
-        return "invalid"
-    bare = _bare_chat_id(text)
-    if bare is None:
-        return "invalid"
-    chats = extra_load()["auto_save_chats"]
-    if any(_bare_chat_id(item.get("uid")) == bare for item in chats):
-        return "exists"
-    chats.append({"uid": int(text), "added_at": datetime.now(timezone.utc).isoformat()})
+def extra_sender_info(entity) -> dict:
+    first = getattr(entity, "first_name", "") or ""
+    last = getattr(entity, "last_name", "") or ""
+    name = f"{first} {last}".strip() or getattr(entity, "title", "") or "Unknown"
+    username = getattr(entity, "username", None)
+    return {
+        "name": name,
+        "username": f"@{username}" if username else "No username",
+        "phone": getattr(entity, "phone", None) or "Unknown",
+    }
+
+
+async def extra_send_personal_copy(client, owner_id, destination: str, file_path: str, caption: str) -> None:
+    """The personal copy goes to Saved Messages, or to the user through the remote bot.
+    If the bot cannot deliver (file too big, bot blocked, ...) Saved Messages is used."""
+    if destination == "bot" and _extra_remote_bot is not None and owner_id is not None:
+        try:
+            from aiogram.types import FSInputFile
+            await _extra_remote_bot.send_document(
+                chat_id=int(owner_id),
+                document=FSInputFile(file_path),
+                caption=caption,
+                parse_mode=None,
+            )
+            return
+        except Exception as exc:
+            logger.warning("Extra save: delivery through the bot failed (%s); using Saved Messages.", exc)
+    await client.send_file("me", file_path, caption=caption, force_document=False)
+
+
+async def extra_save_item(
+    client,
+    owner_id,
+    destination: str,
+    *,
+    media,
+    media_type: str,
+    text: str,
+    sender: dict,
+    source_line: str,
+    tags: str,
+) -> bool:
+    """download -> backup channel -> personal copy -> history -> delete temp file."""
+    file_path = None
+    try:
+        file_path = await client.download_media(
+            media,
+            file=str(TEMP_DOWNLOAD_DIR),
+            progress_callback=create_progress_callback(),
+        )
+        if not file_path:
+            logger.error("Extra save: download failed (%s)", source_line)
+            return False
+
+        now = datetime.now()
+        timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+        caption = (
+            f"📁 {sender['name']} ({sender['username']})\n"
+            f"📞 {sender['phone']}\n"
+            f"🕒 {timestamp}\n"
+            f"{source_line}\n"
+            f"#{sanitize_display_name(sender['name'])} "
+            f"#date_{now.strftime('%Y-%m-%d')} #{media_type} {tags}"
+        )
+        if text:
+            caption += f"\n📄 {text[:200]}"
+        caption = caption[:1000]
+
+        if not await send_to_backup_channel(client, file_path, caption):
+            logger.error("Extra save: backup upload failed for %s", os.path.basename(file_path))
+
+        await extra_send_personal_copy(client, owner_id, destination, file_path, caption)
+
+        try:
+            file_size = os.path.getsize(file_path)
+        except OSError:
+            file_size = 0
+        log_file_history({
+            "timestamp": timestamp,
+            "sender_name": sender["name"],
+            "sender_username": sender["username"],
+            "phone": sender["phone"],
+            "file_name": os.path.basename(file_path),
+            "file_size_bytes": file_size,
+            "media_type": media_type,
+            "caption_snippet": (text or "")[:100],
+        })
+        return True
+    finally:
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError as exc:
+                logger.warning("Could not remove temp file %s: %s", file_path, exc)
+
+
+# ---------- 3) auto-save new media in chosen chats ----------
+
+_USERNAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{4,31}$")
+_CHAT_LINK_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/([A-Za-z][A-Za-z0-9_]{4,31})/?$",
+    re.IGNORECASE,
+)
+
+
+def extra_parse_chat_ref(raw: str) -> Optional[Tuple[str, Any]]:
+    """('id', number) for a UID, ('username', name) for @name or a t.me/name link, else None."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"-?\d{1,20}", text):
+        return ("id", int(text)) if _bare_chat_id(text) is not None else None
+    link = _CHAT_LINK_RE.match(text)
+    if link:
+        return ("username", link.group(1))
+    name = text[1:] if text.startswith("@") else text
+    if _USERNAME_RE.match(name):
+        return ("username", name)
+    return None
+
+
+def _extra_bot_ids() -> set:
+    ids = set()
+    for token in (BOT_TOKEN, REMOTE_BOT_TOKEN):
+        head = str(token or "").split(":", 1)[0]
+        if head.isdigit():
+            ids.add(int(head))
+    return ids
+
+
+async def extra_add_chat(user_id, raw: str) -> Tuple[str, str]:
+    """Returns (status, label). status: ok, invalid, exists, limit, bot, no_client, not_found."""
+    ref = extra_parse_chat_ref(raw)
+    if ref is None:
+        return "invalid", ""
+    auto = extra_user_get(user_id)["auto_save"]
+    if len(auto["chats"]) >= MAX_CHATS_PER_USER:
+        return "limit", ""
+
+    kind, value = ref
+    if kind == "id":
+        bare = _bare_chat_id(value)
+        label = str(value)
+    else:
+        session = extra_session_of_user(user_id)
+        client = client_manager.get(session) if session else None
+        if client is None:
+            return "no_client", ""
+        try:
+            entity = await client.get_entity(value)
+        except Exception:
+            return "not_found", ""
+        bare = _bare_chat_id(getattr(entity, "id", None))
+        if bare is None:
+            return "not_found", ""
+        label = f"@{value}"
+
+    if bare in _extra_bot_ids():
+        return "bot", ""
+    if any(_bare_chat_id(chat["id"]) == bare for chat in auto["chats"]):
+        return "exists", ""
+    extra_user_edit(user_id)["auto_save"]["chats"].append({
+        "id": bare,
+        "label": label[:64],
+        "added_at": datetime.now(timezone.utc).isoformat(),
+    })
     extra_save()
-    return "ok"
+    return "ok", label
 
 
-def extra_remove_chat(raw_uid: str) -> bool:
-    bare = _bare_chat_id(raw_uid)
-    chats = extra_load()["auto_save_chats"]
+def extra_remove_chat(user_id, raw_id) -> bool:
+    bare = _bare_chat_id(raw_id)
+    chats = extra_user_edit(user_id)["auto_save"]["chats"]
     before = len(chats)
-    chats[:] = [item for item in chats if _bare_chat_id(item.get("uid")) != bare]
+    chats[:] = [chat for chat in chats if _bare_chat_id(chat["id"]) != bare]
     if len(chats) != before:
         extra_save()
         return True
     return False
 
 
-async def _is_own_or_backup_chat(client, chat_bare: int) -> bool:
-    """Our own uploads go to 'me' and to the backup channel. Those are never
-    auto-saved, otherwise every saved file would trigger another upload forever."""
+def extra_set_destination(user_id, value: str) -> bool:
+    if value not in DEST_LABELS:
+        return False
+    extra_user_edit(user_id)["auto_save"]["destination"] = value
+    return extra_save()
+
+
+def extra_set_scope(user_id, value: str) -> bool:
+    if value not in SCOPE_LABELS:
+        return False
+    extra_user_edit(user_id)["auto_save"]["scope"] = value
+    return extra_save()
+
+
+async def _is_protected_chat(client, chat_bare: int) -> bool:
+    """Our own uploads go to Saved Messages, the backup channel and the bots. Those
+    chats are never auto-saved, otherwise every saved file would trigger another
+    upload forever."""
+    if chat_bare in _extra_bot_ids():
+        return True
     try:
         me = await client.get_me()
         if _bare_chat_id(getattr(me, "id", None)) == chat_bare:
@@ -1413,117 +1836,288 @@ async def _is_own_or_backup_chat(client, chat_bare: int) -> bool:
 
 
 async def extra_auto_save(client, event, session_name: str) -> None:
+    settings = extra_settings_for_session(session_name)
+    if settings is None:
+        return
+    auto = settings["auto_save"]
+    if not auto["chats"]:
+        return
     chat_bare = _bare_chat_id(event.chat_id)
-    if chat_bare is None or chat_bare not in extra_watched_chat_ids():
+    if chat_bare is None or not any(_bare_chat_id(chat["id"]) == chat_bare for chat in auto["chats"]):
+        return
+    if auto["scope"] == "in" and event.out:
+        return
+    if auto["scope"] == "out" and not event.out:
         return
     message = event.message
     if not (message.photo or message.document):
         return
 
-    key = (int(event.chat_id), int(event.id))
+    key = (session_name, int(event.chat_id), int(event.id))
     if key in _auto_saved_keys:
-        return  # another account in this process already handled this message
+        return
     _auto_saved_keys.add(key)
     if len(_auto_saved_keys) > AUTO_SAVED_MEMORY:
         _auto_saved_keys.clear()
         _auto_saved_keys.add(key)
 
-    if await _is_own_or_backup_chat(client, chat_bare):
+    if await _is_protected_chat(client, chat_bare):
         return
 
-    file_path = None
     try:
         sender = await event.get_sender()
-        first_name = getattr(sender, "first_name", "") or ""
-        last_name = getattr(sender, "last_name", "") or ""
-        full_name = f"{first_name} {last_name}".strip() or "Unknown"
-        username = f"@{sender.username}" if getattr(sender, "username", None) else "No username"
-        phone = getattr(sender, "phone", None) or "Unknown"
-
-        if message.photo:
-            media_type = "photo"
-        elif message.video:
-            media_type = "video"
-        else:
-            media_type = "document"
-
-        file_path = await client.download_media(
-            message,
-            file=str(TEMP_DOWNLOAD_DIR),
-            progress_callback=create_progress_callback(),
-        )
-        if not file_path:
-            logger.error("Auto-save: download failed for chat %s message %s", event.chat_id, event.id)
-            return
-
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         direction = "outgoing" if event.out else "incoming"
-        caption = (
-            f"📁 {full_name} ({username})\n"
-            f"📞 {phone}\n"
-            f"🕒 {timestamp}\n"
-            f"💬 chat {event.chat_id} ({direction})\n"
-            f"#{sanitize_display_name(full_name)} "
-            f"#date_{datetime.now().strftime('%Y-%m-%d')} "
-            f"#{media_type} #auto_save"
+        saved = await extra_save_item(
+            client,
+            extra_owner_of(session_name),
+            auto["destination"],
+            media=message,
+            media_type=extra_media_type(message),
+            text=message.text or "",
+            sender=extra_sender_info(sender),
+            source_line=f"💬 chat {event.chat_id} ({direction})",
+            tags="#auto_save",
         )
-        if message.text:
-            caption += f"\n📄 {message.text[:200]}"
-
-        if not await send_to_backup_channel(client, file_path, caption):
-            logger.error("Auto-save: backup upload failed for %s", os.path.basename(file_path))
-
-        await client.send_file(
-            "me",
-            file_path,
-            caption=f"Auto-saved from chat {event.chat_id}",
-            force_document=False,
-        )
-
-        try:
-            file_size = os.path.getsize(file_path)
-        except OSError:
-            file_size = 0
-
-        log_file_history({
-            "timestamp": timestamp,
-            "sender_name": full_name,
-            "sender_username": username,
-            "phone": phone,
-            "file_name": os.path.basename(file_path),
-            "file_size_bytes": file_size,
-            "media_type": media_type,
-            "caption_snippet": (message.text or "")[:100],
-        })
-        logger.info("Auto-saved %s from chat %s (%s)", media_type, event.chat_id, session_name)
-
+        if saved:
+            logger.info("Auto-saved from chat %s (%s)", event.chat_id, session_name)
     except FloodWaitError as exc:
         logger.warning("Auto-save: FloodWait %s seconds", exc.seconds)
     except Exception:
         logger.exception("Auto-save failed for chat %s (%s)", event.chat_id, session_name)
+
+
+# ---------- 4) save by message link or link range ----------
+
+_LINK_RE = re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/([^?#\s]+)(?:[?#]\S*)?$",
+    re.IGNORECASE,
+)
+_IDS_RE = re.compile(r"^(\d{1,12})(?:-(\d{1,12}))?$")
+
+
+def _parse_id_range(token: str) -> Optional[Tuple[int, int]]:
+    match = _IDS_RE.match(token or "")
+    if not match:
+        return None
+    start = int(match.group(1))
+    end = int(match.group(2)) if match.group(2) else start
+    if start < 1 or end < 1:
+        return None
+    return (start, end) if start <= end else (end, start)
+
+
+def extra_parse_link(token: str) -> Optional[dict]:
+    """Parses one link: t.me/c/<chat>/<msg>[-<last>], t.me/<name>/<msg>[-<last>],
+    t.me/<name>/s/<story>, with an optional topic id before the message id."""
+    match = _LINK_RE.match((token or "").strip())
+    if not match:
+        return None
+    parts = [p for p in match.group(1).strip("/").split("/") if p]
+    if len(parts) < 2:
+        return None
+
+    if parts[0].lower() == "c":
+        if not parts[1].isdigit() or len(parts) not in (3, 4):
+            return None
+        ids = _parse_id_range(parts[-1])
+        if ids is None:
+            return None
+        return {
+            "kind": "message", "peer": ("channel", int(parts[1])),
+            "start": ids[0], "end": ids[1], "base": f"https://t.me/c/{parts[1]}",
+        }
+
+    if not _USERNAME_RE.match(parts[0]):
+        return None
+    name = parts[0]
+    if len(parts) == 3 and parts[1].lower() == "s":
+        ids = _parse_id_range(parts[2])
+        if ids is None:
+            return None
+        return {
+            "kind": "story", "peer": ("username", name),
+            "start": ids[0], "end": ids[1], "base": f"https://t.me/{name}",
+        }
+    if len(parts) in (2, 3):
+        if len(parts) == 3 and not parts[1].isdigit():
+            return None
+        ids = _parse_id_range(parts[-1])
+        if ids is None:
+            return None
+        return {
+            "kind": "message", "peer": ("username", name),
+            "start": ids[0], "end": ids[1], "base": f"https://t.me/{name}",
+        }
+    return None
+
+
+def extra_parse_links(text: str) -> Tuple[List[dict], List[str], Optional[str]]:
+    """Returns (items, bad_tokens, error_key). error_key: 'empty', 'too_many', 'too_big' or None."""
+    tokens = (text or "").split()
+    if not tokens:
+        return [], [], "empty"
+    if len(tokens) > MAX_LINK_TOKENS:
+        return [], [], "too_many"
+    items, bad = [], []
+    total = 0
+    for token in tokens:
+        item = extra_parse_link(token)
+        if item is None:
+            bad.append(token[:60])
+            continue
+        total += item["end"] - item["start"] + 1
+        items.append(item)
+    if total > MAX_LINK_MESSAGES:
+        return [], [], "too_big"
+    return items, bad, None
+
+
+async def _extra_flood_retry(factory):
+    try:
+        return await factory()
+    except FloodWaitError as exc:
+        if exc.seconds > FLOOD_MAX_WAIT:
+            raise
+        await asyncio.sleep(exc.seconds + 1)
+        return await factory()
+
+
+async def _extra_resolve_peer(client, peer: Tuple[str, Any]):
+    kind, value = peer
+    if kind == "username":
+        return await client.get_input_entity(value)
+    from telethon.tl.types import PeerChannel
+    target = PeerChannel(value)
+    try:
+        return await client.get_input_entity(target)
+    except ValueError:
+        # The chat is not in the entity cache yet; loading the dialogs fills it.
+        await client.get_dialogs()
+        return await client.get_input_entity(target)
+
+
+async def _extra_process_link_item(client, owner_id, destination: str, item: dict, summary: dict) -> None:
+    count = item["end"] - item["start"] + 1
+    ids = list(range(item["start"], item["end"] + 1))
+    try:
+        peer = await _extra_resolve_peer(client, item["peer"])
+    except Exception:
+        logger.warning("Link save: cannot access %s", item["base"])
+        summary["missing"] += count
+        return
+
+    if item["kind"] == "story":
+        from telethon.tl import functions
+        stories_api = getattr(functions, "stories", None)
+        if stories_api is None:
+            summary["failed"] += count
+            summary["notes"].append("استوری در این نسخه‌ی Telethon پشتیبانی نمی‌شود.")
+            return
+        try:
+            result = await _extra_flood_retry(
+                lambda: client(stories_api.GetStoriesByIDRequest(peer=peer, id=ids))
+            )
+            entity = await client.get_entity(peer)
+        except FloodWaitError:
+            raise
+        except Exception:
+            logger.exception("Link save: story request failed for %s", item["base"])
+            summary["failed"] += count
+            return
+        stories = list(getattr(result, "stories", None) or [])
+        summary["missing"] += max(0, count - len(stories))
+        for story in stories:
+            media = getattr(story, "media", None)
+            if media is None:
+                summary["missing"] += 1
+                continue
+            media_type = "photo" if "Photo" in type(media).__name__ else "video"
+            saved = await _extra_flood_retry(lambda: extra_save_item(
+                client, owner_id, destination,
+                media=media, media_type=media_type,
+                text=getattr(story, "caption", "") or "",
+                sender=extra_sender_info(entity),
+                source_line=f"🔗 {item['base']}/s/{story.id}",
+                tags="#link_save #story",
+            ))
+            summary["saved" if saved else "failed"] += 1
+            await asyncio.sleep(LINK_ITEM_DELAY)
+        return
+
+    messages = await _extra_flood_retry(lambda: client.get_messages(peer, ids=ids))
+    for message in messages:
+        if message is None:
+            summary["missing"] += 1
+            continue
+        if not (message.photo or message.document):
+            summary["no_media"] += 1
+            continue
+        sender = await message.get_sender()
+        if sender is None:
+            sender = await message.get_chat()
+        saved = await _extra_flood_retry(lambda: extra_save_item(
+            client, owner_id, destination,
+            media=message, media_type=extra_media_type(message),
+            text=message.text or "",
+            sender=extra_sender_info(sender),
+            source_line=f"🔗 {item['base']}/{message.id}",
+            tags="#link_save",
+        ))
+        summary["saved" if saved else "failed"] += 1
+        await asyncio.sleep(LINK_ITEM_DELAY)
+
+
+def _link_summary_text(summary: dict, stopped: bool) -> str:
+    head = "⏹ <b>ذخیره با لینک متوقف شد</b>" if stopped else "✅ <b>ذخیره با لینک تمام شد</b>"
+    lines = [
+        head,
+        "━━━━━━━━━━━━━━━━━━",
+        f"💾 ذخیره‌شده: <b>{summary['saved']}</b>",
+        f"📭 بدون مدیا: <b>{summary['no_media']}</b>",
+        f"🚫 پیدا نشد یا دسترسی نیست: <b>{summary['missing']}</b>",
+        f"⚠️ خطا: <b>{summary['failed']}</b>",
+    ]
+    for note in summary["notes"][:3]:
+        lines.append(_html.escape(str(note)))
+    return "\n".join(lines)
+
+
+async def _extra_link_job(bot, user_id: int, items: List[dict]) -> None:
+    summary = {"saved": 0, "no_media": 0, "missing": 0, "failed": 0, "notes": []}
+    stopped = False
+    try:
+        async with _link_semaphore:
+            session = extra_session_of_user(user_id)
+            client = client_manager.get(session) if session else None
+            if client is None:
+                summary["notes"].append("حساب تو الان متصل نیست؛ سرویس باید روشن باشد.")
+            else:
+                destination = extra_user_get(user_id)["auto_save"]["destination"]
+                for item in items:
+                    await _extra_process_link_item(client, user_id, destination, item, summary)
+    except asyncio.CancelledError:
+        stopped = True
+    except FloodWaitError as exc:
+        summary["notes"].append(f"Telegram فعلاً محدودیت گذاشته ({exc.seconds} ثانیه)؛ بعداً دوباره امتحان کن.")
+    except Exception:
+        logger.exception("Link save job failed for user %s", user_id)
+        summary["notes"].append("خطای غیرمنتظره؛ جزئیات در گزارش‌ها ثبت شد.")
     finally:
-        if file_path and os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except OSError as exc:
-                logger.warning("Could not remove temp file %s: %s", file_path, exc)
+        _link_jobs.pop(user_id, None)
+    try:
+        await bot.send_message(
+            user_id,
+            _link_summary_text(summary, stopped),
+            reply_markup=_ex_markup([
+                [_ex_button("ذخیره با لینک", "ex:link")],
+                [_ex_button("صفحه اصلی", "home")],
+            ]),
+        )
+    except Exception:
+        logger.exception("Could not send the link-save summary to %s", user_id)
 
 
-# ---------- 4) admin panel: "ذخیره و دستورها" inside the remote bot ----------
-
-CHAT_PROMPT_TEXT = (
-    "✍️ <b>افزودن UID</b>\n\n"
-    "UID عددی چت را بفرست.\n"
-    "مثال: <code>123456789</code> برای کاربر، "
-    "<code>-1001234567890</code> برای کانال یا گروه.\n\n"
-    "مدیاهای جدید این چت (ورودی و خروجی) مثل عجب ذخیره می‌شوند."
-)
-CMD_PROMPT_TEXT = (
-    "✍️ <b>افزودن دستور</b>\n\n"
-    "متن دستور را بفرست. مثال: <code>سلام</code>\n"
-    "دستورهای رزرو: عجب و .history"
-)
-
+# ---------- 5) the panel inside the remote bot (for every user) ----------
 
 def _ex_button(text: str, data: str, style: str = "primary"):
     from aiogram.types import InlineKeyboardButton
@@ -1547,29 +2141,29 @@ def _ex_action_markup():
     ])
 
 
-def _ex_menu_screen():
-    data = extra_load()
-    enabled = bool(data.get("auto_delete_command", True))
-    state_label = "🟢 روشن" if enabled else "⚪ خاموش"
+def _ex_menu_screen(uid: int):
+    user = extra_user_get(uid)
+    state_label = "🟢 روشن" if user["auto_delete_command"] else "⚪ خاموش"
     text = (
         "🧩 <b>ذخیره و دستورها</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🗑 حذف خودکار پیام دستور عجب: <b>{state_label}</b>\n"
         "<i>(روشن: پیام دستور بعد از ذخیره یا خطا پاک می‌شود، مثل قبل)</i>\n\n"
-        f"⌨️ دستورهای سفارشی: <b>{len(data['commands'])}</b>\n"
-        f"💾 چت‌های ذخیره خودکار: <b>{len(data['auto_save_chats'])}</b>"
+        f"⌨️ دستورهای سفارشی: <b>{len(user['commands'])}</b>\n"
+        f"💾 چت‌های ذخیره خودکار: <b>{len(user['auto_save']['chats'])}</b>"
     )
     rows = [
-        [_ex_button("حذف خودکار: " + ("روشن" if enabled else "خاموش") + " (تغییر)", "ex:autodel")],
+        [_ex_button("حذف خودکار: " + ("روشن" if user["auto_delete_command"] else "خاموش") + " (تغییر)", "ex:autodel")],
         [_ex_button("دستورهای سفارشی", "ex:cmds")],
         [_ex_button("ذخیره خودکار چت‌ها", "ex:chats")],
-        [_ex_button("مدیریت", "admin")],
+        [_ex_button("ذخیره با لینک", "ex:link")],
+        [_ex_button("صفحه اصلی", "home")],
     ]
     return text, _ex_markup(rows)
 
 
-def _ex_cmds_screen(notice: str = ""):
-    commands = extra_load()["commands"]
+def _ex_cmds_screen(uid: int, notice: str = ""):
+    commands = extra_user_get(uid)["commands"]
     lines = [notice] if notice else []
     lines += ["⌨️ <b>دستورهای سفارشی</b>", "━━━━━━━━━━━━━━━━━━"]
     rows = []
@@ -1588,116 +2182,198 @@ def _ex_cmds_screen(notice: str = ""):
     return "\n".join(lines), _ex_markup(rows)
 
 
-def _ex_chats_screen(notice: str = ""):
-    chats = extra_load()["auto_save_chats"]
+def _ex_chats_screen(uid: int, notice: str = ""):
+    auto = extra_user_get(uid)["auto_save"]
     lines = [notice] if notice else []
     lines += [
         "💾 <b>ذخیره خودکار چت‌ها</b>",
         "━━━━━━━━━━━━━━━━━━",
-        "مدیاهای جدید این چت‌ها ذخیره می‌شوند. فقط UID عددی.",
+        "مدیاهای جدید این چت‌ها ذخیره می‌شوند.",
+        f"📍 مقصد کپی شخصی: <b>{DEST_LABELS[auto['destination']]}</b>",
+        f"📨 نوع پیام‌ها: <b>{SCOPE_LABELS[auto['scope']]}</b>",
+        "",
     ]
     rows = []
-    if not chats:
+    if not auto["chats"]:
         lines.append("هنوز چتی اضافه نشده است.")
-    for idx, item in enumerate(chats, 1):
-        uid = str(item.get("uid"))
-        lines.append(f"{idx}. <code>{_html.escape(uid)}</code>")
-        rows.append([_ex_button(f"🗑 حذف {idx}", f"ex:chat_del:{uid}", "danger")])
-    rows.append([_ex_button("➕ افزودن UID", "ex:chat_add", "success")])
+    for idx, chat in enumerate(auto["chats"], 1):
+        label = _html.escape(str(chat.get("label")))
+        lines.append(f"{idx}. <code>{label}</code>")
+        rows.append([_ex_button(f"🗑 حذف {idx}", f"ex:chat_del:{chat['id']}", "danger")])
+
+    dest_row = []
+    for key, label in DEST_LABELS.items():
+        mark = "✅ " if auto["destination"] == key else ""
+        dest_row.append(_ex_button(mark + label, f"ex:dest:{key}", "success" if mark else "primary"))
+    rows.append(dest_row)
+    for key, label in SCOPE_LABELS.items():
+        mark = "✅ " if auto["scope"] == key else ""
+        rows.append([_ex_button(mark + label, f"ex:scope:{key}", "success" if mark else "primary")])
+    rows.append([_ex_button("➕ افزودن چت", "ex:chat_add", "success")])
     rows.append([_ex_button("بازگشت", "ex:menu")])
     return "\n".join(lines), _ex_markup(rows)
 
 
-def _ex_result(error: Optional[str]) -> str:
-    if error is None:
-        return "✅ دستور اضافه شد."
-    return "⚠️ " + EXTRA_ERROR_TEXT.get(error, "خطا.")
+def _ex_gate_screen():
+    enabled = extra_feature_enabled()
+    text = (
+        "🧩 <b>ذخیره و دستورها (برای همه)</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"وضعیت: <b>{'روشن ✅' if enabled else 'خاموش ⛔'}</b>\n\n"
+        "روشن: همه‌ی کاربران دکمه‌ی «ذخیره و دستورها» را در صفحه اصلی می‌بینند و می‌توانند از آن استفاده کنند.\n\n"
+        "خاموش: دکمه برای کاربران عادی پنهان می‌شود و دستورها و ذخیره خودکار آن‌ها هم اجرا نمی‌شود. "
+        "مدیرها همیشه دسترسی دارند."
+    )
+    toggle = (
+        _ex_button("خاموش کردن برای همه", "ex:gate_set:off", "danger")
+        if enabled else
+        _ex_button("روشن کردن برای همه", "ex:gate_set:on", "success")
+    )
+    return text, _ex_markup([[toggle], [_ex_button("مدیریت", "admin")]])
 
 
-def _admin_state_get(user_id: int) -> Optional[dict]:
-    state = _admin_input.get(user_id)
-    if state is not None and time.monotonic() - state.get("t", 0) > ADMIN_STATE_TTL:
-        _admin_input.pop(user_id, None)
+def _ex_login_screen():
+    text = (
+        "🔐 <b>ابتدا حساب خودت را وارد کن</b>\n\n"
+        "دستورها و ذخیره‌ها روی حساب تلگرام تو اجرا می‌شوند."
+    )
+    return text, _ex_markup([[_ex_button("ورود", "add_account", "success")], [_ex_button("صفحه اصلی", "home")]])
+
+
+def extra_help_section(user_id) -> str:
+    """Text appended to the remote bot's help screen. Empty when the user cannot use the feature."""
+    if not extra_allowed(user_id):
+        return ""
+    return (
+        "\n\n<b>🧩 ذخیره و دستورها</b>\n"
+        "از «ذخیره و دستورها» در صفحه اصلی:\n"
+        "• <b>دستورهای سفارشی:</b> علاوه بر «عجب» کلمه‌ی دلخواه بساز؛ "
+        "یا مدیا را ذخیره می‌کند، یا پیام را با متنی که تعیین کردی جایگزین می‌کند.\n"
+        "• <b>حذف خودکار:</b> تعیین کن پیام «عجب» بعد از ذخیره پاک شود یا بماند.\n"
+        "• <b>ذخیره خودکار چت‌ها:</b> یوزرنیم (<code>@name</code>) یا UID یک چت را بده تا مدیاهای جدیدش "
+        "خودکار ذخیره شود. می‌توانی مقصد کپی شخصی (Saved Messages یا ربات) و نوع پیام‌ها "
+        "(هر دو، فقط دریافتی، فقط ارسالی) را انتخاب کنی. راهنمای پیدا کردن UID داخل همان بخش است.\n"
+        "• <b>ذخیره با لینک:</b> برای کانال، گروه و استوری که نمی‌شود رویشان «عجب» ریپلای کرد، "
+        "لینک پیام یا بازه‌ی پیام‌ها را بفرست؛ مثال: <code>https://t.me/c/1234567890/100-120</code>\n"
+        f"• حداکثر {MAX_LINK_MESSAGES} پیام در هر درخواست لینک.\n"
+        "• مسیر ذخیره همه مثل «عجب» است: کانال بکاپ، کپی شخصی و تاریخچه."
+    )
+
+
+def _prompt_get(user_id: int) -> Optional[dict]:
+    state = _prompt_state.get(user_id)
+    if state is not None and time.monotonic() - state.get("t", 0) > PROMPT_TTL:
+        _prompt_state.pop(user_id, None)
         return None
     return state
 
 
-def _admin_state_set(user_id: int, **fields) -> None:
-    _admin_input[user_id] = {**fields, "t": time.monotonic()}
+def _prompt_set(user_id: int, **fields) -> None:
+    _prompt_state[user_id] = {**fields, "t": time.monotonic()}
 
 
-async def extra_admin_text_input(message, bot) -> bool:
-    """Called first by the remote bot's text handler. Returns True when the text
-    was consumed by one of the add-command or add-UID prompts."""
+async def extra_user_text_input(message, bot) -> bool:
+    """Called first by the remote bot's text handler. Returns True when the text was
+    consumed by one of the prompts (add command, add chat, links)."""
     user = getattr(message, "from_user", None)
-    if user is None or int(user.id) not in REMOTE_ADMIN_IDS:
+    if user is None:
         return False
-    chat_id = int(user.id)
-    state = _admin_state_get(chat_id)
+    uid = int(user.id)
+    state = _prompt_get(uid)
     if state is None:
+        return False
+    login = remote_state.get(uid)
+    if login and login.get("step") in _LOGIN_TEXT_STEPS:
+        return False  # a login code or password is being typed; never touch it
+    if not extra_allowed(uid):
+        _prompt_state.pop(uid, None)
         return False
 
     raw = message.text or ""
     step = state.get("step")
 
     if step == "cmd_trigger":
-        error = extra_validate_trigger(raw)
+        error = extra_validate_trigger(uid, raw)
         if error:
             await bot.send_message(
-                chat_id,
-                f"⚠️ {EXTRA_ERROR_TEXT[error]}\nدوباره بفرست یا لغو کن.",
+                uid, f"⚠️ {EXTRA_ERROR_TEXT[error]}\nدوباره بفرست یا لغو کن.",
                 reply_markup=_ex_cancel_markup(),
             )
             return True
-        _admin_state_set(chat_id, step="cmd_action", trigger=raw.strip())
+        _prompt_set(uid, step="cmd_action", trigger=raw.strip())
         await bot.send_message(
-            chat_id,
-            f"دستور: <code>{_html.escape(raw.strip())}</code>\nچه کاری انجام شود؟",
+            uid, f"دستور: <code>{_html.escape(raw.strip())}</code>\nچه کاری انجام شود؟",
             reply_markup=_ex_action_markup(),
         )
         return True
 
     if step == "cmd_text":
-        error = extra_add_command(state.get("trigger", ""), "text", raw)
+        error = extra_add_command(uid, state.get("trigger", ""), "text", raw)
         if error:
             await bot.send_message(
-                chat_id,
-                f"⚠️ {EXTRA_ERROR_TEXT[error]}\nمتن دیگری بفرست یا لغو کن.",
+                uid, f"⚠️ {EXTRA_ERROR_TEXT[error]}\nمتن دیگری بفرست یا لغو کن.",
                 reply_markup=_ex_cancel_markup(),
             )
             return True
-        _admin_input.pop(chat_id, None)
-        text, markup = _ex_cmds_screen("✅ دستور اضافه شد.")
-        await bot.send_message(chat_id, text, reply_markup=markup)
+        _prompt_state.pop(uid, None)
+        text, markup = _ex_cmds_screen(uid, "✅ دستور اضافه شد.")
+        await bot.send_message(uid, text, reply_markup=markup)
         return True
 
-    if step == "chat_uid":
-        status = extra_add_chat(raw)
-        if status == "invalid":
+    if step == "chat_ref":
+        status, label = await extra_add_chat(uid, raw)
+        if status not in ("ok", "exists"):
             await bot.send_message(
-                chat_id,
-                f"⚠️ {EXTRA_ERROR_TEXT['chat_invalid']}",
+                uid, f"⚠️ {CHAT_ERROR_TEXT[status]}",
                 reply_markup=_ex_cancel_markup(),
             )
             return True
-        _admin_input.pop(chat_id, None)
-        notice = "✅ چت اضافه شد." if status == "ok" else "ℹ️ این UID از قبل ثبت شده است."
-        text, markup = _ex_chats_screen(notice)
-        await bot.send_message(chat_id, text, reply_markup=markup)
+        _prompt_state.pop(uid, None)
+        notice = f"✅ چت اضافه شد: <code>{_html.escape(label)}</code>" if status == "ok" else f"ℹ️ {CHAT_ERROR_TEXT['exists']}"
+        text, markup = _ex_chats_screen(uid, notice)
+        await bot.send_message(uid, text, reply_markup=markup)
         return True
 
-    # step == "cmd_action": the admin has to press one of the buttons
-    await bot.send_message(
-        chat_id,
-        "یکی از گزینه‌های زیر را انتخاب کن.",
-        reply_markup=_ex_action_markup(),
-    )
+    if step == "link_input":
+        if uid in _link_jobs:
+            await bot.send_message(uid, "⏳ یک ذخیره با لینک در حال اجراست. صبر کن تمام شود یا متوقفش کن.")
+            return True
+        items, bad, error = extra_parse_links(raw)
+        problems = {
+            "empty": "لینکی پیدا نشد.",
+            "too_many": f"حداکثر {MAX_LINK_TOKENS} لینک در هر پیام.",
+            "too_big": f"جمع پیام‌ها بیشتر از {MAX_LINK_MESSAGES} است. بازه را کوچک‌تر کن.",
+        }
+        if error or bad or not items:
+            detail = problems.get(error, "")
+            if bad:
+                detail = "لینک نامعتبر:\n" + "\n".join(f"<code>{_html.escape(b)}</code>" for b in bad[:5])
+            await bot.send_message(
+                uid, f"⚠️ {detail or 'لینک معتبر نیست.'}\nدوباره بفرست یا لغو کن.",
+                reply_markup=_ex_cancel_markup(),
+            )
+            return True
+        _prompt_state.pop(uid, None)
+        total = sum(item["end"] - item["start"] + 1 for item in items)
+        task = asyncio.create_task(_extra_link_job(bot, uid, items), name=f"link-save-{uid}")
+        _link_jobs[uid] = task
+        await bot.send_message(
+            uid,
+            f"⏳ <b>ذخیره شروع شد</b>\nتعداد پیام‌ها: <b>{total}</b>\nبعد از اتمام نتیجه را می‌فرستم.",
+            reply_markup=_ex_markup([[_ex_button("توقف", "ex:link_stop", "danger")]]),
+        )
+        return True
+
+    # step == "cmd_action": the user has to press one of the buttons
+    await bot.send_message(uid, "یکی از گزینه‌های زیر را انتخاب کن.", reply_markup=_ex_action_markup())
     return True
 
 
-def register_extra_admin_ui(dp, bot) -> None:
-    """Adds the 'ذخیره و دستورها' panel to the remote admin bot.
-    Called once from start_remote_bot()."""
+def register_extra_ui(dp, bot) -> None:
+    """Adds the 'ذخیره و دستورها' panel to the remote bot. Called once from start_remote_bot()."""
+    global _extra_remote_bot
+    _extra_remote_bot = bot
+
     from aiogram import F
     from aiogram.exceptions import TelegramBadRequest
 
@@ -1716,64 +2392,105 @@ def register_extra_admin_ui(dp, bot) -> None:
                 raise
 
     @dp.callback_query(F.data.startswith("ex:"))
-    async def extra_admin_callback(callback):
-        user_id = int(callback.from_user.id)
-        if user_id not in REMOTE_ADMIN_IDS:
-            await _answer(callback, "این بخش فقط برای مدیر در دسترس است.", alert=True)
-            return
+    async def extra_callback(callback):
+        uid = int(callback.from_user.id)
         data = callback.data or ""
+
+        # ----- admin only: the gate
+        if data == "ex:gate" or data.startswith("ex:gate_set:"):
+            if uid not in REMOTE_ADMIN_IDS:
+                await _answer(callback, "این بخش فقط برای مدیر در دسترس است.", alert=True)
+                return
+            await _answer(callback)
+            if data.startswith("ex:gate_set:"):
+                extra_set_feature_enabled(data.endswith(":on"))
+            await _show(callback, _ex_gate_screen())
+            return
+
+        # ----- everyone else
+        if not extra_allowed(uid):
+            await _answer(callback, "این بخش فعلاً غیرفعال است.", alert=True)
+            return
         await _answer(callback)
+        if not extra_session_of_user(uid):
+            _prompt_state.pop(uid, None)
+            await _show(callback, _ex_login_screen())
+            return
 
         if data == "ex:menu":
-            _admin_input.pop(user_id, None)
-            await _show(callback, _ex_menu_screen())
+            _prompt_state.pop(uid, None)
+            await _show(callback, _ex_menu_screen(uid))
 
         elif data == "ex:autodel":
-            extra_set_auto_delete(not extra_auto_delete_enabled())
-            await _show(callback, _ex_menu_screen())
+            extra_set_auto_delete(uid, not extra_user_get(uid)["auto_delete_command"])
+            await _show(callback, _ex_menu_screen(uid))
 
         elif data == "ex:cmds":
-            _admin_input.pop(user_id, None)
-            await _show(callback, _ex_cmds_screen())
+            _prompt_state.pop(uid, None)
+            await _show(callback, _ex_cmds_screen(uid))
 
         elif data == "ex:cmd_add":
-            _admin_state_set(user_id, step="cmd_trigger")
+            _prompt_set(uid, step="cmd_trigger")
             await _show(callback, (CMD_PROMPT_TEXT, _ex_cancel_markup()))
 
         elif data in ("ex:act:save", "ex:act:text"):
-            state = _admin_state_get(user_id)
+            state = _prompt_get(uid)
             if state is None or state.get("step") != "cmd_action":
-                _admin_input.pop(user_id, None)
-                await _show(callback, _ex_cmds_screen("⚠️ این مرحله منقضی شده است. دوباره شروع کن."))
+                _prompt_state.pop(uid, None)
+                await _show(callback, _ex_cmds_screen(uid, "⚠️ این مرحله منقضی شده است. دوباره شروع کن."))
             elif data == "ex:act:save":
-                error = extra_add_command(state["trigger"], "save")
-                _admin_input.pop(user_id, None)
-                await _show(callback, _ex_cmds_screen(_ex_result(error)))
+                error = extra_add_command(uid, state["trigger"], "save")
+                _prompt_state.pop(uid, None)
+                notice = "✅ دستور اضافه شد." if error is None else "⚠️ " + EXTRA_ERROR_TEXT.get(error, "خطا.")
+                await _show(callback, _ex_cmds_screen(uid, notice))
             else:
-                _admin_state_set(user_id, step="cmd_text", trigger=state["trigger"])
+                _prompt_set(uid, step="cmd_text", trigger=state["trigger"])
                 await _show(callback, ("✍️ متنی که جای پیام دستور نوشته می‌شود را بفرست.", _ex_cancel_markup()))
 
         elif data.startswith("ex:cmd_del:"):
-            removed = extra_remove_command(data.split(":", 2)[2])
-            notice = "🗑 دستور حذف شد." if removed else "ℹ️ این دستور پیدا نشد."
-            await _show(callback, _ex_cmds_screen(notice))
+            removed = extra_remove_command(uid, data.split(":", 2)[2])
+            await _show(callback, _ex_cmds_screen(uid, "🗑 دستور حذف شد." if removed else "ℹ️ این دستور پیدا نشد."))
 
         elif data == "ex:chats":
-            _admin_input.pop(user_id, None)
-            await _show(callback, _ex_chats_screen())
+            _prompt_state.pop(uid, None)
+            await _show(callback, _ex_chats_screen(uid))
 
         elif data == "ex:chat_add":
-            _admin_state_set(user_id, step="chat_uid")
+            _prompt_set(uid, step="chat_ref")
             await _show(callback, (CHAT_PROMPT_TEXT, _ex_cancel_markup()))
 
         elif data.startswith("ex:chat_del:"):
-            removed = extra_remove_chat(data.split(":", 2)[2])
-            notice = "🗑 چت حذف شد." if removed else "ℹ️ این UID پیدا نشد."
-            await _show(callback, _ex_chats_screen(notice))
+            removed = extra_remove_chat(uid, data.split(":", 2)[2])
+            await _show(callback, _ex_chats_screen(uid, "🗑 چت حذف شد." if removed else "ℹ️ این چت پیدا نشد."))
+
+        elif data.startswith("ex:dest:"):
+            extra_set_destination(uid, data.split(":", 2)[2])
+            await _show(callback, _ex_chats_screen(uid))
+
+        elif data.startswith("ex:scope:"):
+            extra_set_scope(uid, data.split(":", 2)[2])
+            await _show(callback, _ex_chats_screen(uid))
+
+        elif data == "ex:link":
+            if uid in _link_jobs:
+                await _show(callback, (
+                    "⏳ یک ذخیره با لینک در حال اجراست.",
+                    _ex_markup([[_ex_button("توقف", "ex:link_stop", "danger")], [_ex_button("بازگشت", "ex:menu")]]),
+                ))
+            else:
+                _prompt_set(uid, step="link_input")
+                await _show(callback, (LINK_PROMPT_TEXT, _ex_cancel_markup()))
+
+        elif data == "ex:link_stop":
+            task = _link_jobs.get(uid)
+            if task is not None and not task.done():
+                task.cancel()
+            else:
+                await _show(callback, _ex_menu_screen(uid))
 
         elif data == "ex:cancel":
-            _admin_input.pop(user_id, None)
-            await _show(callback, _ex_menu_screen())
+            _prompt_state.pop(uid, None)
+            await _show(callback, _ex_menu_screen(uid))
 
 # ============================================================
 # 16) عجب / .history
@@ -1792,14 +2509,14 @@ def setup_bot_handlers(
 
         if not reply:
             try:
-                await extra_delete_command(event)
+                await extra_delete_command(event, session_name)
             except Exception:
                 pass
             return
 
         if not reply.media:
             try:
-                await extra_delete_command(event)
+                await extra_delete_command(event, session_name)
             except Exception:
                 pass
             return
@@ -1809,7 +2526,7 @@ def setup_bot_handlers(
             or hasattr(reply.media, "photo")
         ):
             try:
-                await extra_delete_command(event)
+                await extra_delete_command(event, session_name)
             except Exception:
                 pass
             return
@@ -1920,7 +2637,7 @@ def setup_bot_handlers(
 
             log_file_history(log_entry)
 
-            await extra_delete_command(event)
+            await extra_delete_command(event, session_name)
 
             logger.info(
                 "File saved successfully for session %s",
@@ -1933,7 +2650,7 @@ def setup_bot_handlers(
                 e.seconds,
             )
             try:
-                await extra_delete_command(event)
+                await extra_delete_command(event, session_name)
             except Exception:
                 pass
 
@@ -1943,7 +2660,7 @@ def setup_bot_handlers(
                 session_name,
             )
             try:
-                await extra_delete_command(event)
+                await extra_delete_command(event, session_name)
             except Exception:
                 pass
 
@@ -2499,6 +3216,14 @@ async def start_remote_bot():
                 ),
             ],
         ]
+        if extra_allowed(user_id):
+            rows.append([
+                inline_button(
+                    "ذخیره و دستورها",
+                    "ex:menu",
+                    style="primary",
+                )
+            ])
         if is_admin(user_id):
             rows.append([
                 inline_button(
@@ -3077,6 +3802,7 @@ async def start_remote_bot():
             "• ورودهای ناقص ثبت نمی‌شوند.\n"
             "• هر حساب فقط یک‌بار ثبت می‌شود."
         )
+        text += extra_help_section(callback.from_user.id)
         await callback.message.edit_text(
             text,
             reply_markup=neutral_keyboard([
@@ -3135,7 +3861,7 @@ async def start_remote_bot():
             [('مدیریت حساب‌ها', 'admin_accounts')],
             [('تاریخچه', 'admin_history'), ('گزارش‌ها', 'admin_logs')],
             [('مدیریت 2FA', 'admin_vault')],
-            [('ذخیره و دستورها', 'ex:menu')],
+            [(extra_gate_button_label(), 'ex:gate')],
             [('شروع سرویس', 'admin_start'), ('توقف سرویس', 'admin_stop')],
             [('بروزرسانی', 'admin')],
             [('خانه', 'home')],
@@ -3511,7 +4237,7 @@ async def start_remote_bot():
 
         chat_id = message.from_user.id
         raw_text = message.text or ""
-        if await extra_admin_text_input(message, bot):
+        if await extra_user_text_input(message, bot):
             return
 
         async with remote_state_lock:
@@ -3727,7 +4453,7 @@ async def start_remote_bot():
             name=f"phone-login-{chat_id}",
         )
 
-    register_extra_admin_ui(dp, bot)
+    register_extra_ui(dp, bot)
 
     async def state_cleanup_loop():
         while True:

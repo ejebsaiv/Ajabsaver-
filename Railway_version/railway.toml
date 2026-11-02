@@ -1,5 +1,4 @@
 [deploy]
-startCommand = "python Telegram_Master_V2_1_railway.py"
 numReplicas = 1
-restartPolicyType = "ON_FAILURE"
+restartPolicyType = "ALWAYS"
 restartPolicyMaxRetries = 10
