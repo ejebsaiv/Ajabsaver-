@@ -11,6 +11,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt
 
 COPY Telegram_Master_V2_1_railway.py .
+COPY railway_backup.py .
 
 # Exec form: Python runs as PID 1 and receives Railway's SIGTERM directly.
 CMD ["python", "-u", "Telegram_Master_V2_1_railway.py"]

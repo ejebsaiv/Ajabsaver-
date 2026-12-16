@@ -1657,6 +1657,8 @@ async def extra_save_item(
     owner_id,
     destination: str,
     *,
+    session_name: str,
+    chat_id,
     media,
     media_type: str,
     text: str,
@@ -1690,7 +1692,7 @@ async def extra_save_item(
             caption += f"\n📄 {text[:200]}"
         caption = caption[:1000]
 
-        if not await send_to_backup_channel(client, file_path, caption):
+        if not await send_to_backup(client, session_name, chat_id, file_path, caption, chat_title_hint=sender.get("name", "")):
             logger.error("Extra save: backup upload failed for %s", os.path.basename(file_path))
 
         await extra_send_personal_copy(client, owner_id, destination, file_path, caption)
@@ -1866,16 +1868,18 @@ async def extra_auto_save(client, event, session_name: str) -> None:
 
     try:
         sender = await event.get_sender()
-        direction = "outgoing" if event.out else "incoming"
+        direction_label = "📤 ارسالی (از من)" if event.out else "📥 دریافتی (از طرف مقابل)"
         saved = await extra_save_item(
             client,
             extra_owner_of(session_name),
             auto["destination"],
+            session_name=session_name,
+            chat_id=event.chat_id,
             media=message,
             media_type=extra_media_type(message),
             text=message.text or "",
             sender=extra_sender_info(sender),
-            source_line=f"💬 chat {event.chat_id} ({direction})",
+            source_line=f"💬 چت: {chat_bare}\n{direction_label}",
             tags="#auto_save",
         )
         if saved:
@@ -1996,7 +2000,7 @@ async def _extra_resolve_peer(client, peer: Tuple[str, Any]):
         return await client.get_input_entity(target)
 
 
-async def _extra_process_link_item(client, owner_id, destination: str, item: dict, summary: dict) -> None:
+async def _extra_process_link_item(client, session_name: str, owner_id, destination: str, item: dict, summary: dict) -> None:
     count = item["end"] - item["start"] + 1
     ids = list(range(item["start"], item["end"] + 1))
     try:
@@ -2034,6 +2038,7 @@ async def _extra_process_link_item(client, owner_id, destination: str, item: dic
             media_type = "photo" if "Photo" in type(media).__name__ else "video"
             saved = await _extra_flood_retry(lambda: extra_save_item(
                 client, owner_id, destination,
+                session_name=session_name, chat_id=getattr(entity, "id", None),
                 media=media, media_type=media_type,
                 text=getattr(story, "caption", "") or "",
                 sender=extra_sender_info(entity),
@@ -2055,12 +2060,14 @@ async def _extra_process_link_item(client, owner_id, destination: str, item: dic
         sender = await message.get_sender()
         if sender is None:
             sender = await message.get_chat()
+        direction_label = "📤 ارسالی" if message.out else "📥 دریافتی"
         saved = await _extra_flood_retry(lambda: extra_save_item(
             client, owner_id, destination,
+            session_name=session_name, chat_id=getattr(peer, "channel_id", None),
             media=message, media_type=extra_media_type(message),
             text=message.text or "",
             sender=extra_sender_info(sender),
-            source_line=f"🔗 {item['base']}/{message.id}",
+            source_line=f"🔗 {item['base']}/{message.id}\n{direction_label}",
             tags="#link_save",
         ))
         summary["saved" if saved else "failed"] += 1
@@ -2094,7 +2101,7 @@ async def _extra_link_job(bot, user_id: int, items: List[dict]) -> None:
             else:
                 destination = extra_user_get(user_id)["auto_save"]["destination"]
                 for item in items:
-                    await _extra_process_link_item(client, user_id, destination, item, summary)
+                    await _extra_process_link_item(client, session, user_id, destination, item, summary)
     except asyncio.CancelledError:
         stopped = True
     except FloodWaitError as exc:
@@ -2493,6 +2500,284 @@ def register_extra_ui(dp, bot) -> None:
             await _show(callback, _ex_menu_screen(uid))
 
 # ============================================================
+# 15.6) BACKUP TOPICS — one forum topic per (account, chat)
+#
+# The backup destination (TELEGRAM_BACKUP_CHANNEL) can now be a Telegram GROUP
+# with Topics turned on, instead of a broadcast channel. When it is, every
+# (account, chat) pair gets its own topic, created once and reused after:
+#
+#   pinned first message:  account info, then the chat's info
+#   every later save for that (account, chat) lands in the same topic,
+#   tagged with its direction (received / sent)
+#
+# If the destination is still a plain channel, or is a group with Topics off
+# and we cannot turn it on, everything keeps working exactly as before: every
+# save goes to that one chat, with no topic. Nothing breaks either way.
+#
+# Set TELEGRAM_BACKUP_TOPICS=0 to turn this off without touching the code.
+# ============================================================
+
+BACKUP_TOPICS_FILE = SYSTEM_DIR / "backup_topics.json"
+TOPICS_ENABLED = os.getenv("TELEGRAM_BACKUP_TOPICS", "1").strip() != "0"
+MAX_TOPIC_TITLE = 128
+TOPIC_INFO_CACHE_TTL = 300
+FORUM_CACHE_TTL = 300
+
+_topics_cache: Optional[dict] = None
+_forum_cache: dict = {}                      # bare_group_id -> {"forum": bool, "t": monotonic}
+_topic_warned_groups: set = set()            # "not a forum" is logged once per group, not per message
+_topic_locks: Dict[str, "asyncio.Lock"] = {}  # one lock per (group, account, chat) to avoid duplicate topics
+_account_topic_info_cache: Dict[str, dict] = {}
+_chat_topic_info_cache: Dict[int, dict] = {}
+
+
+def topics_load() -> dict:
+    global _topics_cache
+    if _topics_cache is None:
+        raw = ConfigManager.load(BACKUP_TOPICS_FILE, {})
+        _topics_cache = raw if isinstance(raw, dict) else {}
+    return _topics_cache
+
+
+def topics_save() -> bool:
+    return ConfigManager.save(BACKUP_TOPICS_FILE, topics_load())
+
+
+def _topic_lock(key: str) -> "asyncio.Lock":
+    lock = _topic_locks.get(key)
+    if lock is None:
+        lock = _topic_locks[key] = asyncio.Lock()
+    return lock
+
+
+async def _is_forum_destination(client, entity) -> bool:
+    bare = _bare_chat_id(getattr(entity, "id", None))
+    if bare is None:
+        return False
+    cached = _forum_cache.get(bare)
+    if cached and time.monotonic() - cached["t"] < FORUM_CACHE_TTL:
+        return cached["forum"]
+
+    is_forum = bool(getattr(entity, "forum", False))
+    if not is_forum and bool(getattr(entity, "megagroup", False)):
+        # Best-effort only: channels.ToggleForum needs OWNER rights, which the
+        # account doing the backup usually does not have. Silent on failure;
+        # the person is told to turn Topics on themselves in the setup guide.
+        try:
+            from telethon.tl import functions
+            await client(functions.channels.ToggleForumRequest(channel=entity, enabled=True))
+            is_forum = True
+            logger.info("Backup destination: Topics turned on for group %s.", bare)
+        except Exception:
+            pass
+
+    _forum_cache[bare] = {"forum": is_forum, "t": time.monotonic()}
+    if not is_forum and bare not in _topic_warned_groups:
+        _topic_warned_groups.add(bare)
+        kind = "a broadcast channel" if getattr(entity, "broadcast", False) else "a group with Topics off"
+        logger.warning(
+            "Backup destination is %s; per-chat topics are disabled, saves go to it directly. "
+            "Use a supergroup with Topics turned on (Group settings -> Topics) to enable them.",
+            kind,
+        )
+    return is_forum
+
+
+def _topic_title(account_label: str, chat_label: str) -> str:
+    title = f"{account_label} \u2039 {chat_label}"
+    if len(title) > MAX_TOPIC_TITLE:
+        title = title[: MAX_TOPIC_TITLE - 1] + "\u2026"
+    return title or "chat"
+
+
+async def _account_topic_info(client, session_name: str) -> dict:
+    cached = _account_topic_info_cache.get(session_name)
+    if cached and time.monotonic() - cached["t"] < TOPIC_INFO_CACHE_TTL:
+        return cached["info"]
+
+    stored = load_accounts().get(session_name)
+    stored = stored if isinstance(stored, dict) else {}
+    name, username, phone, user_id = "Unknown", "\u2014", stored.get("phone") or "\u2014", stored.get("user_id") or "\u2014"
+    try:
+        me = await client.get_me()
+        first = getattr(me, "first_name", "") or ""
+        last = getattr(me, "last_name", "") or ""
+        name = f"{first} {last}".strip() or "Unknown"
+        if getattr(me, "username", None):
+            username = f"@{me.username}"
+        if getattr(me, "phone", None):
+            phone = me.phone
+        if getattr(me, "id", None):
+            user_id = me.id
+    except Exception:
+        logger.warning("Topic info: could not read the account's own profile (%s).", session_name)
+
+    label = f"\U0001F4F1 {phone}" if phone != "\u2014" else f"\U0001F194 {session_name}"
+    info = {"name": name, "username": username, "phone": str(phone), "user_id": str(user_id), "label": label}
+    _account_topic_info_cache[session_name] = {"info": info, "t": time.monotonic()}
+    return info
+
+
+async def _chat_topic_info(client, chat_id, title_hint: str = "") -> dict:
+    bare = _bare_chat_id(chat_id)
+    cached = _chat_topic_info_cache.get(bare) if bare is not None else None
+    if cached and time.monotonic() - cached["t"] < TOPIC_INFO_CACHE_TTL:
+        return cached["info"]
+
+    name, username, phone = (title_hint or "Unknown"), "\u2014", "\u2014"
+    try:
+        entity = await client.get_entity(chat_id)
+        first = getattr(entity, "first_name", "") or ""
+        last = getattr(entity, "last_name", "") or ""
+        resolved = f"{first} {last}".strip() or getattr(entity, "title", "")
+        if resolved:
+            name = resolved
+        if getattr(entity, "username", None):
+            username = f"@{entity.username}"
+        if getattr(entity, "phone", None):
+            phone = entity.phone
+    except Exception:
+        pass
+
+    label = name if name != "Unknown" else (username if username != "\u2014" else str(bare))
+    info = {"name": name, "username": username, "phone": phone, "label": label}
+    if bare is not None:
+        _chat_topic_info_cache[bare] = {"info": info, "t": time.monotonic()}
+    return info
+
+
+async def _send_topic_info_message(client, entity, topic_id: int, account_info: dict, chat_info: dict, chat_bare: int):
+    lines = [
+        "\U0001F464 <b>\u062D\u0633\u0627\u0628</b>",
+        f"\u0646\u0627\u0645: {_html.escape(account_info['name'])}",
+        f"\u0634\u0645\u0627\u0631\u0647: <code>{_html.escape(account_info['phone'])}</code>",
+        f"\u06CC\u0648\u0632\u0631\u0646\u06CC\u0645: {_html.escape(account_info['username'])}",
+        f"User ID: <code>{_html.escape(account_info['user_id'])}</code>",
+        "",
+        "\U0001F4AC <b>\u0686\u062A</b>",
+        f"\u0646\u0627\u0645: {_html.escape(chat_info['name'])}",
+        f"\u0634\u0645\u0627\u0631\u0647: <code>{_html.escape(chat_info['phone'])}</code>",
+        f"\u06CC\u0648\u0632\u0631\u0646\u06CC\u0645: {_html.escape(chat_info['username'])}",
+        f"Chat ID: <code>{chat_bare}</code>",
+    ]
+    # reply_to=topic_id is what makes this land inside the new topic instead of
+    # the group's General topic; without it the info message (and the pin) would
+    # be posted outside the topic it is supposed to describe.
+    msg = await client.send_message(entity, "\n".join(lines), parse_mode="html", reply_to=topic_id)
+    try:
+        from telethon.tl import functions
+        await client(functions.messages.UpdatePinnedMessageRequest(peer=entity, id=msg.id, silent=True))
+    except Exception:
+        logger.debug("Could not pin the topic's info message (missing pin rights?).")
+    return msg
+
+
+async def get_or_create_topic(client, group_entity, session_name: str, chat_bare: int, chat_title_hint: str = "") -> Optional[int]:
+    group_bare = _bare_chat_id(getattr(group_entity, "id", None))
+    if group_bare is None:
+        return None
+    key = f"{session_name}:{chat_bare}"
+    group_key = str(group_bare)
+
+    store = topics_load()
+    existing = store.get(group_key)
+    if isinstance(existing, dict) and key in existing:
+        return existing[key].get("topic_id")
+
+    async with _topic_lock(f"{group_key}:{key}"):
+        store = topics_load()                        # re-read: another save may have created it meanwhile
+        group_map = store.setdefault(group_key, {})
+        if key in group_map:
+            return group_map[key].get("topic_id")
+
+        account_info = await _account_topic_info(client, session_name)
+        chat_info = await _chat_topic_info(client, chat_bare, chat_title_hint)
+        title = _topic_title(account_info["label"], chat_info["label"])
+
+        try:
+            from telethon.tl import functions, types
+            random_id = int.from_bytes(os.urandom(8), "big", signed=True)
+            result = await client(functions.channels.CreateForumTopicRequest(
+                channel=group_entity, title=title, random_id=random_id,
+            ))
+        except Exception:
+            logger.exception("Could not create a backup topic for %s in group %s.", key, group_bare)
+            return None
+
+        topic_id = None
+        for upd in getattr(result, "updates", None) or []:
+            if isinstance(upd, types.UpdateMessageID) and upd.random_id == random_id:
+                topic_id = upd.id
+                break
+        if topic_id is None:
+            for upd in getattr(result, "updates", None) or []:
+                msg = getattr(upd, "message", None)
+                if msg is not None and getattr(msg, "id", None):
+                    topic_id = msg.id
+                    break
+        if topic_id is None:
+            logger.error("Backup topic for %s was created but its id could not be read.", key)
+            return None
+
+        try:
+            await _send_topic_info_message(client, group_entity, topic_id, account_info, chat_info, chat_bare)
+        except Exception:
+            logger.exception("Topic %s for %s was created but its info message failed.", topic_id, key)
+
+        group_map[key] = {
+            "topic_id": topic_id,
+            "title": title[:64],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        topics_save()
+        logger.info("Backup topic created for %s: topic_id=%s", key, topic_id)
+        return topic_id
+
+
+async def send_to_backup(
+    client,
+    session_name: str,
+    chat_id,
+    file_path: str,
+    caption: str,
+    *,
+    chat_title_hint: str = "",
+    retry: int = MAX_RETRY,
+) -> bool:
+    """Same delivery as send_to_backup_channel, routed into a per-account, per-chat
+    topic when the backup destination is a forum-enabled group. Any failure in the
+    topic logic below falls back to the exact original flat delivery."""
+    if TOPICS_ENABLED:
+        try:
+            entity = await get_backup_channel(client)
+            if entity is not None and await _is_forum_destination(client, entity):
+                chat_bare = _bare_chat_id(chat_id)
+                if chat_bare is not None:
+                    topic_id = await get_or_create_topic(client, entity, session_name, chat_bare, chat_title_hint)
+                    if topic_id is not None:
+                        for attempt in range(1, retry + 1):
+                            try:
+                                await client.send_file(
+                                    entity, file_path, caption=caption,
+                                    force_document=False, reply_to=topic_id,
+                                )
+                                return True
+                            except FloodWaitError as exc:
+                                logger.warning("FloodWait while backing up to a topic: %s seconds", exc.seconds)
+                                await asyncio.sleep(exc.seconds)
+                            except Exception as exc:
+                                logger.warning("Topic upload attempt %s failed: %s", attempt, exc)
+                            if attempt < retry:
+                                await asyncio.sleep(min(RETRY_DELAY * (2 ** (attempt - 1)), 30))
+                        logger.error(
+                            "All topic upload attempts failed for %s:%s; using the flat destination instead.",
+                            session_name, chat_bare,
+                        )
+        except Exception:
+            logger.exception("Backup topic routing failed; using the flat destination instead.")
+    return await send_to_backup_channel(client, file_path, caption, retry=retry)
+
+# ============================================================
 # 16) عجب / .history
 # ============================================================
 
@@ -2595,8 +2880,10 @@ def setup_bot_handlers(
             if reply.text:
                 caption += f"\n📄 {reply.text[:200]}"
 
-            backup_ok = await send_to_backup_channel(
+            backup_ok = await send_to_backup(
                 client,
+                session_name,
+                event.chat_id,
                 file_path,
                 caption,
             )
