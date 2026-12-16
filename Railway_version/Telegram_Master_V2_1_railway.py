@@ -2981,7 +2981,7 @@ def force_join_save(data: dict) -> None:
     except Exception as exc:
         logger.warning("force_join_save failed: %s", exc)
 
-# broadcast_forward_patched
+# broadcast_copy_entities_patched
 def _broadcast_capture(message) -> Optional[dict]:
     caption = ""
     if getattr(message, "caption", None):
@@ -2990,21 +2990,51 @@ def _broadcast_capture(message) -> Optional[dict]:
         caption = str(message.text)
     caption = caption.strip()
 
+    has_media = bool(
+        getattr(message, "photo", None)
+        or getattr(message, "video", None)
+        or getattr(message, "document", None)
+        or getattr(message, "animation", None)
+        or getattr(message, "voice", None)
+        or getattr(message, "audio", None)
+        or getattr(message, "video_note", None)
+        or getattr(message, "sticker", None)
+    )
+
     is_fwd = (
         getattr(message, "forward_origin", None) is not None
         or getattr(message, "forward_from", None) is not None
         or getattr(message, "forward_from_chat", None) is not None
         or getattr(message, "forward_sender_name", None) is not None
     )
+
+    html_text = ""
+    try:
+        html_text = str(getattr(message, "html_text", "") or "")
+    except Exception:
+        html_text = ""
+    if not html_text:
+        import html as _html_mod
+        html_text = _html_mod.escape(caption)
+
     if is_fwd:
         return {
             "mode": "forward",
             "source_chat_id": int(message.chat.id),
             "source_message_id": int(message.message_id),
-            "preview_caption": caption[:300],
+            "preview_caption": html_text[:300],
+            "has_media": has_media,
         }
-    if getattr(message, "text", None):
-        return {"mode": "text", "text": str(message.text)}
+
+    if caption or has_media:
+        return {
+            "mode": "copy",
+            "source_chat_id": int(message.chat.id),
+            "source_message_id": int(message.message_id),
+            "text": html_text,
+            "preview_caption": html_text[:300],
+            "has_media": has_media,
+        }
     return None
 
 
@@ -4825,8 +4855,8 @@ async def start_remote_bot():
             if not state or state.get("step") != "broadcast_confirm":
                 await safe_callback_answer(callback, "این پیام منقضی شده")
                 return
-            mode = state.get("mode", "text")
-            text = state.get("broadcast_text", "")
+            mode = state.get("mode", "copy")
+            text = state.get("text", "")
             source_chat_id = state.get("source_chat_id")
             source_message_id = state.get("source_message_id")
             recipients = list(state.get("broadcast_recipients") or sorted(REMOTE_ADMIN_IDS))
@@ -4835,27 +4865,44 @@ async def start_remote_bot():
             await callback.message.edit_text("⏳ در حال ارسال پیام همگانی...")
         except Exception:
             pass
-        import html as _html_bc
-        safe_text = _html_bc.escape(text)
+
         success = 0
         failed = 0
         for uid in recipients:
+            uid_int = int(uid)
             try:
                 if mode == "forward" and source_chat_id and source_message_id:
-                    await bot.forward_message(int(uid), int(source_chat_id), int(source_message_id))
+                    try:
+                        await bot.forward_message(uid_int, int(source_chat_id), int(source_message_id))
+                    except Exception as fwd_exc:
+                        logger.warning("Broadcast forward to %s failed (%s); trying copy_message", uid_int, fwd_exc)
+                        await bot.copy_message(uid_int, int(source_chat_id), int(source_message_id))
+                elif source_chat_id and source_message_id:
+                    try:
+                        await bot.copy_message(uid_int, int(source_chat_id), int(source_message_id))
+                    except Exception as copy_exc:
+                        if text:
+                            logger.warning("Broadcast copy to %s failed (%s); trying send_message HTML", uid_int, copy_exc)
+                            await bot.send_message(uid_int, text, parse_mode="HTML")
+                        else:
+                            raise
                 else:
-                    await bot.send_message(int(uid), safe_text)
+                    await bot.send_message(uid_int, text, parse_mode="HTML")
                 success += 1
             except Exception as exc:
-                logger.warning("Broadcast to %s failed: %s", uid, exc)
+                logger.warning("Broadcast to %s failed: %s", uid_int, exc)
                 failed += 1
             await asyncio.sleep(0.05)
+
         await clear_remote_state(chat_id)
         try:
             await callback.message.edit_text(
-                "📊 <b>گزارش ارسال همگانی</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                f"✅ موفق: <b>{success}</b>\n"
+                "📊 <b>گزارش ارسال همگانی</b>
+"
+                "━━━━━━━━━━━━━━━━━━
+"
+                f"✅ موفق: <b>{success}</b>
+"
                 f"❌ ناموفق: <b>{failed}</b>"
             )
         except Exception:
@@ -4868,55 +4915,6 @@ async def start_remote_bot():
             )
         except Exception:
             pass
-
-    # force_join_patched handlers
-    def _fj_menu_markup():
-        cfg = force_join_load()
-        enabled = bool(cfg.get("enabled", True))
-        channels = cfg.get("channels") or []
-        exempt = cfg.get("exempt_users") or []
-        rows = []
-        rows.append([InlineKeyboardButton(
-            text=("🟢 فعال — برای خاموش کردن بزن" if enabled else "🔴 خاموش — برای روشن کردن بزن"),
-            callback_data="fj:toggle",
-        )])
-        rows.append([InlineKeyboardButton(
-            text=f"➕ افزودن کانال/گروه ({len(channels)})",
-            callback_data="fj:add",
-        )])
-        for ch in channels:
-            title = (str(ch.get("title") or ch.get("chat_id")))[:40]
-            rows.append([InlineKeyboardButton(
-                text=f"🗑 حذف: {title}",
-                callback_data=f"fj:rm:{ch.get('chat_id')}",
-            )])
-        rows.append([InlineKeyboardButton(
-            text=f"👤 لیست معاف‌ها ({len(exempt)})",
-            callback_data="fj:exempt",
-        )])
-        rows.append([InlineKeyboardButton(text="🔙 بازگشت به مدیریت", callback_data="admin")])
-        return InlineKeyboardMarkup(inline_keyboard=rows)
-
-    async def _fj_menu_text():
-        cfg = force_join_load()
-        enabled = bool(cfg.get("enabled", True))
-        channels = cfg.get("channels") or []
-        exempt = cfg.get("exempt_users") or []
-        lines = [
-            "🔒 <b>عضویت اجباری</b>",
-            "━━━━━━━━━━━━━━━━━━",
-            f"وضعیت: {'🟢 فعال' if enabled else '🔴 خاموش'}",
-            f"تعداد کانال/گروه: <b>{len(channels)}</b>",
-            f"تعداد معاف‌ها: <b>{len(exempt)}</b>",
-            "",
-            "کاربرانی که استارت می‌زنند باید عضو کانال‌ها/گروه‌های زیر باشند. ربات باید در آن‌ها ادمین باشد تا عضویت را چک کند. ادمین‌ها و لیست معاف‌ها نیازی به عضویت ندارند.",
-        ]
-        if channels:
-            lines.append("")
-            lines.append("<b>کانال‌ها/گروه‌ها:</b>")
-            for i, ch in enumerate(channels, 1):
-                lines.append(f"{i}. {_html.escape(str(ch.get('title') or '?'))} — <code>{_html.escape(str(ch.get('chat_id')))}</code>")
-        return "\n".join(lines)
 
     @dp.callback_query(F.data == "fj:menu")
     async def fj_menu_callback(callback: CallbackQuery):
@@ -5632,15 +5630,10 @@ async def start_remote_bot():
             if not captured:
                 await bot.send_message(
                     chat_id,
-                    "⚠ یک متن یا پیام فورواردشده بفرست.",
+                    "⚠ یک متن یا پیام مدیا بفرست.",
                     reply_markup=cancel_inline_keyboard(),
                 )
                 return
-            if captured.get("mode") == "text":
-                try:
-                    await message.delete()
-                except Exception:
-                    pass
             recipients = state.get("broadcast_recipients") or []
             if not recipients:
                 recipients = sorted(REMOTE_ADMIN_IDS)
@@ -5649,31 +5642,24 @@ async def start_remote_bot():
                 state["broadcast_recipients"] = recipients
                 state["step"] = "broadcast_confirm"
                 state["last_activity"] = time.monotonic()
-            import html as _html_bc
             preview_markup = neutral_keyboard([
                 [('✅ ارسال', 'broadcast_confirm')],
                 [('❌ لغو', 'cancel_add')],
             ])
-            if captured["mode"] == "forward":
-                preview_caption = captured.get("preview_caption", "")
-                body = f"<blockquote>{_html_bc.escape(preview_caption)}</blockquote>" if preview_caption else ""
-                preview_text = (
-                    "📢 <b>پیش‌نمایش پیام همگانی (فوروارد)</b>\n"
-                    "━━━━━━━━━━━━━━━━━━\n"
-                    f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>\n"
-                    "📨 حالت: فوروارد مستقیم (منبع اصلی حفظ می‌شود)\n"
-                    + body
-                )
-            else:
-                preview_safe = _html_bc.escape(captured["text"])
-                if len(preview_safe) > 3200:
-                    preview_safe = preview_safe[:3200] + "…"
-                preview_text = (
-                    "📢 <b>پیش‌نمایش پیام همگانی</b>\n"
-                    "━━━━━━━━━━━━━━━━━━\n"
-                    f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>\n\n"
-                    f"<blockquote>{preview_safe}</blockquote>"
-                )
+            preview_caption = captured.get("preview_caption", "")
+            mode_line = "📨 حالت: فوروارد مستقیم" if captured.get("mode") == "forward" else "📋 حالت: کپی با حفظ فرمت (لینک/نقل‌قول/مدیا)"
+            body = f"<blockquote>{preview_caption}</blockquote>" if preview_caption else ""
+            preview_text = (
+                "📢 <b>پیش‌نمایش پیام همگانی</b>
+"
+                "━━━━━━━━━━━━━━━━━━
+"
+                f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>
+"
+                f"{mode_line}
+"
+                + body
+            )
             await bot.send_message(chat_id, preview_text, reply_markup=preview_markup)
             return
 
@@ -5827,7 +5813,7 @@ async def start_remote_bot():
         if not captured:
             await bot.send_message(
                 chat_id,
-                "⚠ لطفاً پیام را از کانال/چت مبدأ فوروارد کن (نه ارسال مستقیم).",
+                "⚠ پیام مدیا معتبر نبود.",
                 reply_markup=cancel_inline_keyboard(),
             )
             return
@@ -5839,18 +5825,22 @@ async def start_remote_bot():
             state["broadcast_recipients"] = recipients
             state["step"] = "broadcast_confirm"
             state["last_activity"] = time.monotonic()
-        import html as _html_bc
         preview_markup = neutral_keyboard([
             [('✅ ارسال', 'broadcast_confirm')],
             [('❌ لغو', 'cancel_add')],
         ])
         preview_caption = captured.get("preview_caption", "")
-        body = f"<blockquote>{_html_bc.escape(preview_caption)}</blockquote>" if preview_caption else ""
+        mode_line = "📨 حالت: فوروارد مستقیم" if captured.get("mode") == "forward" else "📋 حالت: کپی با حفظ فرمت و مدیا"
+        body = f"<blockquote>{preview_caption}</blockquote>" if preview_caption else ""
         preview_text = (
-            "📢 <b>پیش‌نمایش پیام همگانی (فوروارد)</b>\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>\n"
-            "📨 حالت: فوروارد مستقیم (منبع اصلی حفظ می‌شود)\n"
+            "📢 <b>پیش‌نمایش پیام همگانی (مدیا)</b>
+"
+            "━━━━━━━━━━━━━━━━━━
+"
+            f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>
+"
+            f"{mode_line}
+"
             + body
         )
         await bot.send_message(chat_id, preview_text, reply_markup=preview_markup)
