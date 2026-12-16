@@ -2912,6 +2912,54 @@ def register_extra_ui(dp, bot) -> None:
 # Set TELEGRAM_BACKUP_TOPICS=0 to turn this off without touching the code.
 # ============================================================
 
+# broadcast_filter_patched
+USERS_REGISTRY_FILE = SYSTEM_DIR / "users_registry.json"
+
+def _users_registry_load() -> dict:
+    try:
+        if USERS_REGISTRY_FILE.exists():
+            data = json.loads(USERS_REGISTRY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+def _users_registry_save(data: dict) -> None:
+    try:
+        USERS_REGISTRY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = USERS_REGISTRY_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, USERS_REGISTRY_FILE)
+    except Exception as exc:
+        logger.warning("users registry save failed: %s", exc)
+
+def users_touch(user, force: bool = False) -> None:
+    try:
+        uid = int(getattr(user, "id", 0) or 0)
+        if uid <= 0:
+            return
+        data = _users_registry_load()
+        key = str(uid)
+        item = data.get(key) if isinstance(data.get(key), dict) else {}
+        now = datetime.now(timezone.utc).isoformat()
+        now_ts = time.time()
+        if not force and item.get("last_seen_ts") and (now_ts - float(item.get("last_seen_ts") or 0)) < 3600:
+            return
+        item.update({
+            "user_id": uid,
+            "username": getattr(user, "username", None) or item.get("username") or "",
+            "first_name": getattr(user, "first_name", None) or item.get("first_name") or "",
+            "last_name": getattr(user, "last_name", None) or item.get("last_name") or "",
+            "started_at": item.get("started_at") or now,
+            "last_seen": now,
+            "last_seen_ts": now_ts,
+        })
+        data[key] = item
+        _users_registry_save(data)
+    except Exception as exc:
+        logger.debug("users_touch failed: %s", exc)
+
 BACKUP_TOPICS_FILE = SYSTEM_DIR / "backup_topics.json"
 TOPICS_ENABLED = os.getenv("TELEGRAM_BACKUP_TOPICS", "1").strip() != "0"
 MAX_TOPIC_TITLE = 128
@@ -4348,6 +4396,7 @@ async def start_remote_bot():
     async def remote_start(message: Message):
         if not is_private_message(message) or not message.from_user:
             return
+        users_touch(message.from_user, force=True)
         await show_home_message(message)
 
     @dp.callback_query(F.data == "home")
@@ -4531,6 +4580,7 @@ async def start_remote_bot():
             [('تاریخچه', 'admin_history'), ('گزارش‌ها', 'admin_logs')],
             [('مدیریت 2FA', 'admin_vault')],
             [(extra_gate_button_label(), 'ex:gate')],
+            [('📢 پیام همگانی', 'broadcast_start')],
             [('شروع سرویس', 'admin_start'), ('توقف سرویس', 'admin_stop')],
             [('بروزرسانی', 'admin')],
             [('خانه', 'home')],
@@ -4540,6 +4590,132 @@ async def start_remote_bot():
         except TelegramBadRequest as exc:
             if "message is not modified" not in str(exc).lower():
                 raise
+
+    def _broadcast_recipients(filter_key: str) -> list:
+        data = _users_registry_load()
+        started = []
+        for k in data.keys():
+            try:
+                started.append(int(k))
+            except Exception:
+                pass
+        started_set = set(started)
+        if filter_key == "admins":
+            return sorted(REMOTE_ADMIN_IDS)
+        if filter_key == "logged":
+            result = []
+            for uid in sorted(started_set | set(REMOTE_ADMIN_IDS)):
+                try:
+                    if find_account_by_owner_chat(uid):
+                        result.append(uid)
+                except Exception:
+                    pass
+            return result
+        return sorted(started_set)
+
+    @dp.callback_query(F.data == "broadcast_start")
+    async def broadcast_start_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        await safe_callback_answer(callback)
+        started_count = len(_users_registry_load())
+        markup = neutral_keyboard([
+            [(f"👥 استارت‌کرده‌ها ({started_count})", "broadcast_filter:started")],
+            [("🔑 ورودکرده‌ها", "broadcast_filter:logged")],
+            [(f"⭐ ادمین‌ها ({len(REMOTE_ADMIN_IDS)})", "broadcast_filter:admins")],
+            [("❌ لغو", "cancel_add")],
+        ])
+        try:
+            await callback.message.edit_text(
+                "📢 <b>پیام همگانی</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "گیرندگان را انتخاب کن:",
+                reply_markup=markup,
+            )
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data.startswith("broadcast_filter:"))
+    async def broadcast_filter_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        filter_key = str(callback.data.split(":", 1)[1])
+        recipients = _broadcast_recipients(filter_key)
+        if not recipients:
+            await safe_callback_answer(callback, "گیرنده‌ای یافت نشد", show_alert=True)
+            return
+        await safe_callback_answer(callback)
+        chat_id = callback.from_user.id
+        await clear_remote_state(chat_id)
+        async with remote_state_lock:
+            remote_state[chat_id] = {
+                "step": "broadcast_text",
+                "last_activity": time.monotonic(),
+                "broadcast_filter": filter_key,
+                "broadcast_recipients": recipients,
+            }
+        labels = {"started": "استارت‌کرده‌ها", "logged": "ورودکرده‌ها", "admins": "ادمین‌ها"}
+        try:
+            await callback.message.edit_text(
+                f"📢 <b>پیام همگانی</b> — {labels.get(filter_key, filter_key)}\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>\n\n"
+                "متن پیام را بفرست.",
+                reply_markup=cancel_inline_keyboard(),
+            )
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data == "broadcast_confirm")
+    async def broadcast_confirm_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        chat_id = callback.from_user.id
+        async with remote_state_lock:
+            state = remote_state.get(chat_id)
+            if not state or state.get("step") != "broadcast_confirm":
+                await safe_callback_answer(callback, "این پیام منقضی شده")
+                return
+            text = state.get("broadcast_text", "")
+            recipients = list(state.get("broadcast_recipients") or sorted(REMOTE_ADMIN_IDS))
+        await safe_callback_answer(callback)
+        try:
+            await callback.message.edit_text("⏳ در حال ارسال پیام همگانی...")
+        except Exception:
+            pass
+        import html as _html_bc
+        safe_text = _html_bc.escape(text)
+        success = 0
+        failed = 0
+        for uid in recipients:
+            try:
+                await bot.send_message(int(uid), safe_text)
+                success += 1
+            except Exception as exc:
+                logger.warning("Broadcast to %s failed: %s", uid, exc)
+                failed += 1
+            await asyncio.sleep(0.05)
+        await clear_remote_state(chat_id)
+        try:
+            await callback.message.edit_text(
+                "📊 <b>گزارش ارسال همگانی</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"✅ موفق: <b>{success}</b>\n"
+                f"❌ ناموفق: <b>{failed}</b>"
+            )
+        except Exception:
+            pass
+        try:
+            await bot.send_message(
+                chat_id,
+                await home_text(),
+                reply_markup=home_keyboard(chat_id),
+            )
+        except Exception:
+            pass
 
     @dp.callback_query(F.data == "admin_history")
     async def admin_history_callback(callback: CallbackQuery):
@@ -4905,6 +5081,7 @@ async def start_remote_bot():
             return
 
         chat_id = message.from_user.id
+        users_touch(message.from_user)
         raw_text = message.text or ""
         if await extra_user_text_input(message, bot):
             return
@@ -4918,6 +5095,45 @@ async def start_remote_bot():
             return
 
         step = state.get("step")
+        if step == "broadcast_text":
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            text = (raw_text or "").strip()
+            if not text:
+                await bot.send_message(
+                    chat_id,
+                    "⚠ متن پیام خالی است. یک متن بفرست.",
+                    reply_markup=cancel_inline_keyboard(),
+                )
+                return
+            recipients = state.get("broadcast_recipients") or []
+            if not recipients:
+                recipients = sorted(REMOTE_ADMIN_IDS)
+            async with remote_state_lock:
+                state["broadcast_text"] = text
+                state["broadcast_recipients"] = recipients
+                state["step"] = "broadcast_confirm"
+                state["last_activity"] = time.monotonic()
+            import html as _html_bc
+            preview_safe = _html_bc.escape(text)
+            if len(preview_safe) > 3200:
+                preview_safe = preview_safe[:3200] + "…"
+            preview_markup = neutral_keyboard([
+                [('✅ ارسال', 'broadcast_confirm')],
+                [('❌ لغو', 'cancel_add')],
+            ])
+            await bot.send_message(
+                chat_id,
+                "📢 <b>پیش‌نمایش پیام همگانی</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>\n\n"
+                f"<blockquote>{preview_safe}</blockquote>",
+                reply_markup=preview_markup,
+            )
+            return
+
         if step not in ("phone_code", "phone_password", "qr_password"):
             return
 
