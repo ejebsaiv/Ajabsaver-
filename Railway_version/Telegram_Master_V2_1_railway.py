@@ -4699,8 +4699,7 @@ async def start_remote_bot():
             [('تاریخچه', 'admin_history'), ('گزارش‌ها', 'admin_logs')],
             [('مدیریت 2FA', 'admin_vault')],
             [(extra_gate_button_label(), 'ex:gate')],
-            [('📢 پیام همگانی', 'broadcast_start')],
-            [('🔒 عضویت اجباری', 'fj:menu')],
+            [('📣 پیام و عضویت', 'notify_menu')],
             [('شروع سرویس', 'admin_start'), ('توقف سرویس', 'admin_stop')],
             [('بروزرسانی', 'admin')],
             [('خانه', 'home')],
@@ -5051,6 +5050,31 @@ async def start_remote_bot():
         await safe_callback_answer(callback, "✅ عضویت تأیید شد")
         try:
             await callback.message.edit_text(await home_text(), reply_markup=home_keyboard(uid))
+        except Exception:
+            pass
+
+    # notify_submenu_patched
+    def _notify_menu_markup():
+        rows = [
+            [('📢 پیام همگانی', 'broadcast_start')],
+            [('🔒 عضویت اجباری', 'fj:menu')],
+            [('🔙 بازگشت به مدیریت', 'admin')],
+        ]
+        return neutral_keyboard(rows)
+
+    @dp.callback_query(F.data == "notify_menu")
+    async def notify_menu_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        await safe_callback_answer(callback)
+        try:
+            await callback.message.edit_text(
+                "📣 <b>پیام و عضویت</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "یکی از گزینه‌های زیر را انتخاب کن:",
+                reply_markup=_notify_menu_markup(),
+            )
         except Exception:
             pass
 
