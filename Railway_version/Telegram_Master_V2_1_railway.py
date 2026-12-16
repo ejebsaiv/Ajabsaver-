@@ -1158,6 +1158,69 @@ except Exception:
     aiohttp = None
 # staging_all_files_patched
 
+# safe_media_delete_patched
+def _safe_delete_media(path) -> bool:
+    """Only delete files inside 02_MEDIA/TEMP or 02_MEDIA/SAVED. Never 01_SESSIONS or 00_SYSTEM."""
+    if not path:
+        return False
+    try:
+        p = Path(path).resolve()
+        media_root = MEDIA_DIR.resolve()
+        sessions_root = SESSIONS_DIR.resolve()
+        system_root = SYSTEM_DIR.resolve()
+        temp_root = MEDIA_TEMP_DIR.resolve()
+        saved_root = MEDIA_SAVED_DIR.resolve()
+    except Exception:
+        return False
+
+    for protected in (sessions_root, system_root):
+        try:
+            p.relative_to(protected)
+            logger.warning("Refusing to delete protected path: %s", p)
+            return False
+        except ValueError:
+            pass
+
+    allowed = False
+    for sub in (temp_root, saved_root):
+        try:
+            p.relative_to(sub)
+            allowed = True
+            break
+        except ValueError:
+            pass
+
+    if not allowed:
+        logger.warning("Refusing to delete outside media temp/saved dirs: %s", p)
+        return False
+
+    if p.exists() and p.is_file():
+        try:
+            p.unlink()
+            logger.info("Media temp file deleted: %s", p)
+            return True
+        except OSError as exc:
+            logger.warning("Could not delete media file %s: %s", p, exc)
+    return False
+
+
+def _cleanup_media_temp_startup() -> int:
+    removed = 0
+    try:
+        if MEDIA_TEMP_DIR.exists():
+            for item in MEDIA_TEMP_DIR.iterdir():
+                if item.is_file() and _safe_delete_media(item):
+                    removed += 1
+    except Exception as exc:
+        logger.warning("cleanup media temp startup failed: %s", exc)
+    return removed
+
+try:
+    _cleanup_media_temp_startup()
+except Exception:
+    pass
+
+
 # ============================================================
 
 _bot_forum_cache: dict = {}
@@ -1347,20 +1410,22 @@ async def _send_large_via_staging(client, forum_chat_id, topic_id: int, file_pat
     if not staging_msg_id:
         logger.error("Staging upload returned no message id.")
         return False
-    copy_res = await _bot_api("copyMessage", {
-        "chat_id": _norm_chat_id(forum_chat_id),
-        "message_thread_id": int(topic_id),
-        "from_chat_id": staging_id,
-        "message_id": int(staging_msg_id),
-    })
-    if not copy_res.get("ok"):
-        logger.error("Bot API copyMessage from staging failed: %s", copy_res.get("description"))
-        return False
     try:
-        await client.delete_messages(staging_entity, [staging_msg_id])
-    except Exception:
-        pass
-    return True
+        copy_res = await _bot_api("copyMessage", {
+            "chat_id": _norm_chat_id(forum_chat_id),
+            "message_thread_id": int(topic_id),
+            "from_chat_id": staging_id,
+            "message_id": int(staging_msg_id),
+        })
+        if not copy_res.get("ok"):
+            logger.error("Bot API copyMessage from staging failed: %s", copy_res.get("description"))
+            return False
+        return True
+    finally:
+        try:
+            await client.delete_messages(staging_entity, [staging_msg_id])
+        except Exception:
+            pass
 
 async def _send_to_backup_via_bot_topic(client, session_name: str, chat_id, file_path: str, caption: str, chat_title_hint: str = "") -> bool:
     if not TOPICS_ENABLED:
@@ -2033,6 +2098,7 @@ async def extra_save_item(
             file_size = os.path.getsize(file_path)
         except OSError:
             file_size = 0
+        _safe_delete_media(file_path)
         log_file_history({
             "timestamp": timestamp,
             "sender_name": sender["name"],
@@ -2045,11 +2111,8 @@ async def extra_save_item(
         })
         return True
     finally:
-        if file_path and os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except OSError as exc:
-                logger.warning("Could not remove temp file %s: %s", file_path, exc)
+        if file_path:
+            _safe_delete_media(file_path)
 
 
 # ---------- 3) auto-save new media in chosen chats ----------
@@ -3277,19 +3340,7 @@ def setup_bot_handlers(
 
         finally:
             if file_path:
-                try:
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
-                        logger.info(
-                            "Temporary file removed: %s",
-                            file_path,
-                        )
-                except OSError as e:
-                    logger.warning(
-                        "Could not remove temp file %s: %s",
-                        file_path,
-                        e,
-                    )
+                _safe_delete_media(file_path)
 
     @client.on(events.NewMessage(pattern=r"^\.history$"))
     async def history_handler(event):
