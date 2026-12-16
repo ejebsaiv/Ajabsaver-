@@ -1146,6 +1146,298 @@ async def send_to_backup_channel(
         retry=MAX_RETRY,
     )
 
+
+# ============================================================
+# 15.7) BOT API TOPIC BACKUP (bot_topic_backup_patched)
+# ============================================================
+
+_bot_forum_cache: dict = {}
+_bot_topic_warned_groups: set = set()
+
+def _norm_chat_id(value):
+    s = str(value).strip()
+    if s.lstrip("-").isdigit():
+        try:
+            return int(s)
+        except Exception:
+            return s
+    return s
+
+async def _bot_api(method: str, payload: dict) -> dict:
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    async with aiohttp.ClientSession() as session:
+        async with session.post(url, json=payload) as resp:
+            try:
+                return await resp.json(content_type=None)
+            except Exception:
+                text = await resp.text()
+                return {"ok": False, "description": f"HTTP {resp.status}: {text[:200]}"}
+
+async def _bot_api_upload(method: str, payload: dict, file_field: str, file_path: str) -> dict:
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    data = aiohttp.FormData()
+    for k, v in payload.items():
+        if v is not None:
+            data.add_field(k, str(v))
+    filename = os.path.basename(file_path)
+    with open(file_path, "rb") as fh:
+        data.add_field(file_field, fh, filename=filename)
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, data=data) as resp:
+                try:
+                    return await resp.json(content_type=None)
+                except Exception:
+                    text = await resp.text()
+                    return {"ok": False, "description": f"HTTP {resp.status}: {text[:200]}"}
+
+async def _bot_is_forum(chat_id) -> bool:
+    cid = _norm_chat_id(chat_id)
+    key = str(cid)
+    cached = _bot_forum_cache.get(key)
+    if cached and time.monotonic() - cached["t"] < FORUM_CACHE_TTL:
+        return cached["forum"]
+    res = await _bot_api("getChat", {"chat_id": cid})
+    if not res.get("ok"):
+        logger.warning("Bot API getChat failed for %s: %s", cid, res.get("description"))
+        return False
+    result = res.get("result") or {}
+    is_forum = bool(result.get("is_forum", False))
+    _bot_forum_cache[key] = {"forum": is_forum, "t": time.monotonic()}
+    if not is_forum and key not in _bot_topic_warned_groups:
+        _bot_topic_warned_groups.add(key)
+        kind = "a broadcast channel" if result.get("type") == "channel" else "a group with Topics off"
+        logger.warning(
+            "Backup destination is %s (bot check); per-chat topics are disabled, saves go to it directly.",
+            kind,
+        )
+    return is_forum
+
+async def _source_chat_info(client, chat_id, fallback_title: str = ""):
+    emoji, kind, title = "💬", "chat", fallback_title or str(chat_id)
+    try:
+        from telethon.tl import types as tl_types
+        ent = await client.get_entity(chat_id)
+        me = await client.get_me()
+        if isinstance(ent, tl_types.User):
+            if getattr(ent, "id", None) == getattr(me, "id", None):
+                emoji, kind, title = "💾", "saved", "Saved Messages"
+            elif getattr(ent, "bot", False):
+                emoji, kind = "🤖", "bot"
+                first = getattr(ent, "first_name", "") or ""
+                last = getattr(ent, "last_name", "") or ""
+                title = (f"{first} {last}").strip() or getattr(ent, "username", None) or f"Bot {ent.id}"
+            else:
+                emoji, kind = "👤", "private"
+                first = getattr(ent, "first_name", "") or ""
+                last = getattr(ent, "last_name", "") or ""
+                title = (f"{first} {last}").strip() or getattr(ent, "username", None) or f"User {ent.id}"
+        elif isinstance(ent, tl_types.Chat):
+            emoji, kind = "👥", "group"
+            title = getattr(ent, "title", None) or f"Group {ent.id}"
+        elif isinstance(ent, tl_types.Channel):
+            if getattr(ent, "megagroup", False):
+                emoji, kind = "👥", "group"
+            else:
+                emoji, kind = "📢", "channel"
+            title = getattr(ent, "title", None) or f"Channel {ent.id}"
+    except Exception as exc:
+        logger.warning("Could not resolve source chat %s for topic title: %s", chat_id, exc)
+    return emoji, title, kind
+
+def _topic_title_for_bot(account_label: str, emoji: str, chat_title: str) -> str:
+    title = f"{account_label} ‹ {emoji} {chat_title}"
+    if len(title) > MAX_TOPIC_TITLE:
+        title = title[: MAX_TOPIC_TITLE - 1] + "…"
+    return title or "chat"
+
+async def _get_or_create_topic_bot(forum_chat_id, session_name: str, chat_bare: int, title: str, meta_text: str):
+    group_bare = _bare_chat_id(forum_chat_id)
+    if group_bare is None:
+        return None
+    key = f"{session_name}:{chat_bare}"
+    group_key = str(group_bare)
+    store = topics_load()
+    existing = store.get(group_key)
+    if isinstance(existing, dict) and key in existing:
+        topic_id = existing[key].get("topic_id")
+        if topic_id:
+            return int(topic_id)
+    async with _topic_lock(f"{group_key}:{key}"):
+        store = topics_load()
+        group_map = store.setdefault(group_key, {})
+        if key in group_map and group_map[key].get("topic_id"):
+            return int(group_map[key]["topic_id"])
+        res = await _bot_api("createForumTopic", {"chat_id": _norm_chat_id(forum_chat_id), "name": title[:128]})
+        if not res.get("ok"):
+            logger.error("Bot API createForumTopic failed for %s: %s", key, res.get("description"))
+            return None
+        topic_id = int((res.get("result") or {}).get("message_thread_id") or 0)
+        if topic_id <= 0:
+            logger.error("Bot API createForumTopic returned no message_thread_id for %s", key)
+            return None
+        if meta_text:
+            msg_res = await _bot_api("sendMessage", {
+                "chat_id": _norm_chat_id(forum_chat_id),
+                "message_thread_id": topic_id,
+                "text": meta_text[:4096],
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            })
+            if msg_res.get("ok"):
+                msg_id = (msg_res.get("result") or {}).get("message_id")
+                if msg_id:
+                    await _bot_api("pinChatMessage", {
+                        "chat_id": _norm_chat_id(forum_chat_id),
+                        "message_id": msg_id,
+                        "disable_notification": True,
+                    })
+            else:
+                logger.warning("Bot API sendMessage (topic meta) failed for %s: %s", key, msg_res.get("description"))
+        group_map[key] = {
+            "topic_id": topic_id,
+            "title": title[:64],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        topics_save()
+        logger.info("Backup topic created (bot API) for %s: topic_id=%s", key, topic_id)
+        return topic_id
+
+async def _bot_send_document_to_topic(forum_chat_id, topic_id: int, file_path: str, caption: str):
+    payload = {
+        "chat_id": _norm_chat_id(forum_chat_id),
+        "message_thread_id": int(topic_id),
+        "caption": (caption or "")[:1024],
+    }
+    res = await _bot_api_upload("sendDocument", payload, "document", file_path)
+    if res.get("ok"):
+        return True, ""
+    return False, str(res.get("description") or "")
+
+async def _send_large_via_staging(client, forum_chat_id, topic_id: int, file_path: str, caption: str):
+    staging_raw = os.getenv("TELEGRAM_STAGING_CHANNEL", "").strip()
+    if not staging_raw:
+        logger.error("TELEGRAM_STAGING_CHANNEL is not set; cannot send file larger than 50MB via Bot API.")
+        return False
+    staging_id = _norm_chat_id(staging_raw)
+    try:
+        staging_entity = await client.get_entity(staging_id)
+    except Exception as exc:
+        logger.error("Could not resolve TELEGRAM_STAGING_CHANNEL %s with the user session: %s", staging_raw, exc)
+        return False
+    try:
+        msg = await client.send_file(
+            staging_entity,
+            file_path,
+            caption=(caption or "")[:1024],
+            force_document=True,
+        )
+    except Exception as exc:
+        logger.error("User session could not upload large file to staging channel: %s", exc)
+        return False
+    staging_msg_id = getattr(msg, "id", None)
+    if not staging_msg_id:
+        logger.error("Staging upload returned no message id.")
+        return False
+    copy_res = await _bot_api("copyMessage", {
+        "chat_id": _norm_chat_id(forum_chat_id),
+        "message_thread_id": int(topic_id),
+        "from_chat_id": staging_id,
+        "message_id": int(staging_msg_id),
+    })
+    if not copy_res.get("ok"):
+        logger.error("Bot API copyMessage from staging failed: %s", copy_res.get("description"))
+        return False
+    try:
+        await client.delete_messages(staging_entity, [staging_msg_id])
+    except Exception:
+        pass
+    return True
+
+async def _send_to_backup_via_bot_topic(client, session_name: str, chat_id, file_path: str, caption: str, chat_title_hint: str = "") -> bool:
+    if not TOPICS_ENABLED:
+        return False
+    forum_raw = get_configured_backup_channel()
+    if not forum_raw:
+        return False
+    forum_chat_id = _norm_chat_id(forum_raw)
+    if not await _bot_is_forum(forum_chat_id):
+        return False
+    emoji, chat_title, kind = await _source_chat_info(client, chat_id, chat_title_hint)
+    try:
+        account_info = await _account_topic_info(client, session_name)
+        account_label = account_info.get("label") or session_name
+        account_name = account_info.get("name", "")
+        account_phone = account_info.get("phone", "")
+    except Exception:
+        account_label = session_name
+        account_name = ""
+        account_phone = ""
+    chat_bare = _bare_chat_id(chat_id)
+    if chat_bare is None:
+        return False
+    title = _topic_title_for_bot(account_label, emoji, chat_title)
+    meta_text = (
+        "<b>📌 مشخصات تاپیک بکاپ</b>\n\n"
+        f"<b>حساب:</b> {html.escape(str(account_name))} ({html.escape(str(account_phone))})\n"
+        f"<b>چت:</b> {html.escape(str(chat_title))} — <code>{html.escape(str(kind))}</code>\n"
+        f"<b>شناسه چت:</b> <code>{html.escape(str(chat_id))}</code>\n"
+        f"<b>زمان ایجاد:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+    )
+    topic_id = await _get_or_create_topic_bot(forum_chat_id, session_name, chat_bare, title, meta_text)
+    if topic_id is None:
+        return False
+    size = os.path.getsize(file_path)
+    if size <= 50 * 1024 * 1024:
+        ok, desc = await _bot_send_document_to_topic(forum_chat_id, topic_id, file_path, caption)
+        if ok:
+            return True
+        if "thread" in desc.lower() or "topic" in desc.lower():
+            group_bare = _bare_chat_id(forum_chat_id)
+            if group_bare is not None:
+                store = topics_load()
+                gmap = store.get(str(group_bare))
+                if isinstance(gmap, dict):
+                    gmap.pop(f"{session_name}:{chat_bare}", None)
+                    topics_save()
+            topic_id = await _get_or_create_topic_bot(forum_chat_id, session_name, chat_bare, title, meta_text)
+            if topic_id is None:
+                return False
+            ok, desc = await _bot_send_document_to_topic(forum_chat_id, topic_id, file_path, caption)
+            if ok:
+                return True
+        logger.error("Bot API topic send failed for %s:%s: %s", session_name, chat_bare, desc)
+        return False
+    else:
+        ok = await _send_large_via_staging(client, forum_chat_id, topic_id, file_path, caption)
+        if ok:
+            return True
+        logger.error("Large file staging send failed for %s:%s", session_name, chat_bare)
+        return False
+
+async def send_session_backup_via_bot_topic(client, session_name: str, file_path: str, caption: str) -> bool:
+    if not TOPICS_ENABLED:
+        return False
+    forum_raw = get_configured_backup_channel()
+    if not forum_raw:
+        return False
+    forum_chat_id = _norm_chat_id(forum_raw)
+    if not await _bot_is_forum(forum_chat_id):
+        return False
+    title = "🔑 سشن‌ها"
+    meta_text = (
+        "<b>📌 مشخصات تاپیک سشن‌ها</b>\n\n"
+        "این تاپیک برای بکاپ فایل‌های سشن ساخته شده است.\n"
+        f"<b>زمان ایجاد:</b> {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+    )
+    topic_id = await _get_or_create_topic_bot(forum_chat_id, "sessions", 0, title, meta_text)
+    if topic_id is None:
+        return False
+    size = os.path.getsize(file_path)
+    if size <= 50 * 1024 * 1024:
+        ok, desc = await _bot_send_document_to_topic(forum_chat_id, topic_id, file_path, caption)
+        return bool(ok)
+    return await _send_large_via_staging(client, forum_chat_id, topic_id, file_path, caption)
+
 # ============================================================
 # 14) GENERAL HELPERS
 # ============================================================
@@ -2777,37 +3069,17 @@ async def send_to_backup(
     chat_title_hint: str = "",
     retry: int = MAX_RETRY,
 ) -> bool:
-    """Same delivery as send_to_backup_channel, routed into a per-account, per-chat
-    topic when the backup destination is a forum-enabled group. Any failure in the
-    topic logic below falls back to the exact original flat delivery."""
+    """Route saves into per-chat forum topics via Bot API (bot_topic_backup_patched).
+    Falls back to the original flat delivery if topic routing fails."""
     if TOPICS_ENABLED:
         try:
-            entity = await get_backup_channel(client)
-            if entity is not None and await _is_forum_destination(client, entity):
-                chat_bare = _bare_chat_id(chat_id)
-                if chat_bare is not None:
-                    topic_id = await get_or_create_topic(client, entity, session_name, chat_bare, chat_title_hint)
-                    if topic_id is not None:
-                        for attempt in range(1, retry + 1):
-                            try:
-                                await client.send_file(
-                                    entity, file_path, caption=caption,
-                                    force_document=False, reply_to=topic_id,
-                                )
-                                return True
-                            except FloodWaitError as exc:
-                                logger.warning("FloodWait while backing up to a topic: %s seconds", exc.seconds)
-                                await asyncio.sleep(exc.seconds)
-                            except Exception as exc:
-                                logger.warning("Topic upload attempt %s failed: %s", attempt, exc)
-                            if attempt < retry:
-                                await asyncio.sleep(min(RETRY_DELAY * (2 ** (attempt - 1)), 30))
-                        logger.error(
-                            "All topic upload attempts failed for %s:%s; using the flat destination instead.",
-                            session_name, chat_bare,
-                        )
+            ok = await _send_to_backup_via_bot_topic(
+                client, session_name, chat_id, file_path, caption, chat_title_hint
+            )
+            if ok:
+                return True
         except Exception:
-            logger.exception("Backup topic routing failed; using the flat destination instead.")
+            logger.exception("Bot API topic backup failed; falling back to flat destination.")
     return await send_to_backup_channel(client, file_path, caption, retry=retry)
 
 # ============================================================
@@ -3089,11 +3361,18 @@ async def backup_session_on_login(
             f"🕒 Session created: {timestamp}"
         )
 
-        success = await send_to_backup_channel(
+        success = await send_session_backup_via_bot_topic(
             client,
+            session_name,
             str(session_file),
             caption,
         )
+        if not success:
+            success = await send_to_backup_channel(
+                client,
+                str(session_file),
+                caption,
+            )
 
         if success:
             logger.info("Session backup sent for %s", session_name)
