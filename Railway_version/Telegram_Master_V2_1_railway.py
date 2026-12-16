@@ -4897,12 +4897,9 @@ async def start_remote_bot():
         await clear_remote_state(chat_id)
         try:
             await callback.message.edit_text(
-                "📊 <b>گزارش ارسال همگانی</b>
-"
-                "━━━━━━━━━━━━━━━━━━
-"
-                f"✅ موفق: <b>{success}</b>
-"
+                "📊 <b>گزارش ارسال همگانی</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"✅ موفق: <b>{success}</b>\n"
                 f"❌ ناموفق: <b>{failed}</b>"
             )
         except Exception:
@@ -4912,199 +4909,6 @@ async def start_remote_bot():
                 chat_id,
                 await home_text(),
                 reply_markup=home_keyboard(chat_id),
-            )
-        except Exception:
-            pass
-
-    @dp.callback_query(F.data == "fj:menu")
-    async def fj_menu_callback(callback: CallbackQuery):
-        if not is_admin(callback.from_user.id):
-            await answer_denied(callback)
-            return
-        await safe_callback_answer(callback)
-        try:
-            await callback.message.edit_text(await _fj_menu_text(), reply_markup=_fj_menu_markup())
-        except Exception:
-            pass
-
-    @dp.callback_query(F.data == "fj:toggle")
-    async def fj_toggle_callback(callback: CallbackQuery):
-        if not is_admin(callback.from_user.id):
-            await answer_denied(callback)
-            return
-        cfg = force_join_load()
-        cfg["enabled"] = not bool(cfg.get("enabled", True))
-        force_join_save(cfg)
-        await safe_callback_answer(callback, "🟢 فعال شد" if cfg["enabled"] else "🔴 خاموش شد")
-        try:
-            await callback.message.edit_text(await _fj_menu_text(), reply_markup=_fj_menu_markup())
-        except Exception:
-            pass
-
-    @dp.callback_query(F.data == "fj:add")
-    async def fj_add_callback(callback: CallbackQuery):
-        if not is_admin(callback.from_user.id):
-            await answer_denied(callback)
-            return
-        await safe_callback_answer(callback)
-        chat_id = callback.from_user.id
-        await clear_remote_state(chat_id)
-        async with remote_state_lock:
-            remote_state[chat_id] = {
-                "step": "fj_add_channel",
-                "last_activity": time.monotonic(),
-            }
-        try:
-            await callback.message.edit_text(
-                "➕ <b>افزودن کانال/گروه</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                "آیدی عددی (مثل <code>-1001234567890</code>) یا یوزرنیم (مثل <code>@mychannel</code>) را بفرست.\n\n"
-                "⚠️ ربات باید از قبل در آن کانال/گروه <b>ادمین</b> باشد تا بتواند عضویت را چک کند.",
-                reply_markup=cancel_inline_keyboard(),
-            )
-        except Exception:
-            pass
-
-    @dp.callback_query(F.data.startswith("fj:rm:"))
-    async def fj_rm_callback(callback: CallbackQuery):
-        if not is_admin(callback.from_user.id):
-            await answer_denied(callback)
-            return
-        raw = str(callback.data.split(":", 2)[-1])
-        cfg = force_join_load()
-        before = len(cfg.get("channels") or [])
-        cfg["channels"] = [c for c in (cfg.get("channels") or []) if str(c.get("chat_id")) != str(raw)]
-        after = len(cfg["channels"])
-        force_join_save(cfg)
-        await safe_callback_answer(callback, "حذف شد" if after < before else "یافت نشد")
-        try:
-            await callback.message.edit_text(await _fj_menu_text(), reply_markup=_fj_menu_markup())
-        except Exception:
-            pass
-
-    def _fj_exempt_screen(exempt):
-        lines = ["👤 <b>لیست معاف‌ها</b>", "━━━━━━━━━━━━━━━━━━"]
-        if not exempt:
-            lines.append("خالی است.")
-        else:
-            for x in exempt:
-                lines.append(f"• <code>{x}</code>")
-        lines.append("")
-        lines.append("این آیدی‌ها (علاوه بر ادمین‌ها) نیازی به عضویت در کانال‌ها ندارند.")
-        rows = []
-        for x in exempt:
-            rows.append([InlineKeyboardButton(text=f"🗑 حذف {x}", callback_data=f"fj:exempt_rm:{x}")])
-        rows.append([InlineKeyboardButton(text="➕ افزودن آیدی", callback_data="fj:exempt_add")])
-        rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data="fj:menu")])
-        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
-
-    @dp.callback_query(F.data == "fj:exempt")
-    async def fj_exempt_callback(callback: CallbackQuery):
-        if not is_admin(callback.from_user.id):
-            await answer_denied(callback)
-            return
-        await safe_callback_answer(callback)
-        cfg = force_join_load()
-        text, markup = _fj_exempt_screen(cfg.get("exempt_users") or [])
-        try:
-            await callback.message.edit_text(text, reply_markup=markup)
-        except Exception:
-            pass
-
-    @dp.callback_query(F.data == "fj:exempt_add")
-    async def fj_exempt_add_callback(callback: CallbackQuery):
-        if not is_admin(callback.from_user.id):
-            await answer_denied(callback)
-            return
-        await safe_callback_answer(callback)
-        chat_id = callback.from_user.id
-        await clear_remote_state(chat_id)
-        async with remote_state_lock:
-            remote_state[chat_id] = {
-                "step": "fj_add_exempt",
-                "last_activity": time.monotonic(),
-            }
-        try:
-            await callback.message.edit_text(
-                "👤 <b>افزودن به لیست معاف‌ها</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                "آیدی عددی کاربر را بفرست (مثلاً <code>123456789</code>).",
-                reply_markup=cancel_inline_keyboard(),
-            )
-        except Exception:
-            pass
-
-    @dp.callback_query(F.data.startswith("fj:exempt_rm:"))
-    async def fj_exempt_rm_callback(callback: CallbackQuery):
-        if not is_admin(callback.from_user.id):
-            await answer_denied(callback)
-            return
-        raw = str(callback.data.split(":", 2)[-1])
-        try:
-            target = int(raw)
-        except Exception:
-            await safe_callback_answer(callback, "آیدی نامعتبر")
-            return
-        cfg = force_join_load()
-        before = len(cfg.get("exempt_users") or [])
-        cfg["exempt_users"] = [int(x) for x in (cfg.get("exempt_users") or []) if int(x) != target]
-        after = len(cfg["exempt_users"])
-        force_join_save(cfg)
-        await safe_callback_answer(callback, "حذف شد" if after < before else "یافت نشد")
-        text, markup = _fj_exempt_screen(cfg.get("exempt_users") or [])
-        try:
-            await callback.message.edit_text(text, reply_markup=markup)
-        except Exception:
-            pass
-
-    @dp.callback_query(F.data == "fj:check")
-    async def fj_check_callback(callback: CallbackQuery):
-        if not callback.from_user:
-            return
-        uid = int(callback.from_user.id)
-        if _fj_user_exempt(uid):
-            await safe_callback_answer(callback, "✅")
-            try:
-                await callback.message.edit_text(await home_text(), reply_markup=home_keyboard(uid))
-            except Exception:
-                pass
-            return
-        missing = await _fj_missing_channels(uid)
-        if missing:
-            await safe_callback_answer(callback, "هنوز عضو همه کانال‌ها نشده‌ای", show_alert=True)
-            text, markup = await _fj_screen(uid)
-            try:
-                await callback.message.edit_text(text, reply_markup=markup)
-            except Exception:
-                pass
-            return
-        await safe_callback_answer(callback, "✅ عضویت تأیید شد")
-        try:
-            await callback.message.edit_text(await home_text(), reply_markup=home_keyboard(uid))
-        except Exception:
-            pass
-
-    # notify_submenu_patched
-    def _notify_menu_markup():
-        rows = [
-            [('📢 پیام همگانی', 'broadcast_start')],
-            [('🔒 عضویت اجباری', 'fj:menu')],
-            [('🔙 بازگشت به مدیریت', 'admin')],
-        ]
-        return neutral_keyboard(rows)
-
-    @dp.callback_query(F.data == "notify_menu")
-    async def notify_menu_callback(callback: CallbackQuery):
-        if not is_admin(callback.from_user.id):
-            await answer_denied(callback)
-            return
-        await safe_callback_answer(callback)
-        try:
-            await callback.message.edit_text(
-                "📣 <b>پیام و عضویت</b>\n"
-                "━━━━━━━━━━━━━━━━━━\n"
-                "یکی از گزینه‌های زیر را انتخاب کن:",
-                reply_markup=_notify_menu_markup(),
             )
         except Exception:
             pass
@@ -5650,14 +5454,10 @@ async def start_remote_bot():
             mode_line = "📨 حالت: فوروارد مستقیم" if captured.get("mode") == "forward" else "📋 حالت: کپی با حفظ فرمت (لینک/نقل‌قول/مدیا)"
             body = f"<blockquote>{preview_caption}</blockquote>" if preview_caption else ""
             preview_text = (
-                "📢 <b>پیش‌نمایش پیام همگانی</b>
-"
-                "━━━━━━━━━━━━━━━━━━
-"
-                f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>
-"
-                f"{mode_line}
-"
+                "📢 <b>پیش‌نمایش پیام همگانی</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>\n"
+                f"{mode_line}\n"
                 + body
             )
             await bot.send_message(chat_id, preview_text, reply_markup=preview_markup)
@@ -5833,14 +5633,10 @@ async def start_remote_bot():
         mode_line = "📨 حالت: فوروارد مستقیم" if captured.get("mode") == "forward" else "📋 حالت: کپی با حفظ فرمت و مدیا"
         body = f"<blockquote>{preview_caption}</blockquote>" if preview_caption else ""
         preview_text = (
-            "📢 <b>پیش‌نمایش پیام همگانی (مدیا)</b>
-"
-            "━━━━━━━━━━━━━━━━━━
-"
-            f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>
-"
-            f"{mode_line}
-"
+            "📢 <b>پیش‌نمایش پیام همگانی (مدیا)</b>\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            f"📬 تعداد گیرندگان: <b>{len(recipients)}</b>\n"
+            f"{mode_line}\n"
             + body
         )
         await bot.send_message(chat_id, preview_text, reply_markup=preview_markup)
