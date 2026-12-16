@@ -1149,6 +1149,15 @@ async def send_to_backup_channel(
 
 # ============================================================
 # 15.7) BOT API TOPIC BACKUP (bot_topic_backup_patched)
+import html as _html_std
+html = _html_std
+try:
+    import aiohttp as _aiohttp_std
+    aiohttp = _aiohttp_std
+except Exception:
+    aiohttp = None
+# staging_all_files_patched
+
 # ============================================================
 
 _bot_forum_cache: dict = {}
@@ -1386,6 +1395,14 @@ async def _send_to_backup_via_bot_topic(client, session_name: str, chat_id, file
     topic_id = await _get_or_create_topic_bot(forum_chat_id, session_name, chat_bare, title, meta_text)
     if topic_id is None:
         return False
+    staging_raw = os.getenv("TELEGRAM_STAGING_CHANNEL", "").strip()
+    if staging_raw:
+        ok = await _send_large_via_staging(client, forum_chat_id, topic_id, file_path, caption)
+        if ok:
+            logger.info("File routed via staging channel to topic %s (%s:%s)", topic_id, session_name, chat_bare)
+            return True
+        logger.warning("Staging channel route failed for %s:%s; falling back to direct Bot API if small enough.", session_name, chat_bare)
+
     size = os.path.getsize(file_path)
     if size <= 50 * 1024 * 1024:
         ok, desc = await _bot_send_document_to_topic(forum_chat_id, topic_id, file_path, caption)
@@ -1408,10 +1425,7 @@ async def _send_to_backup_via_bot_topic(client, session_name: str, chat_id, file
         logger.error("Bot API topic send failed for %s:%s: %s", session_name, chat_bare, desc)
         return False
     else:
-        ok = await _send_large_via_staging(client, forum_chat_id, topic_id, file_path, caption)
-        if ok:
-            return True
-        logger.error("Large file staging send failed for %s:%s", session_name, chat_bare)
+        logger.error("File >50MB and staging channel route failed for %s:%s", session_name, chat_bare)
         return False
 
 async def send_session_backup_via_bot_topic(client, session_name: str, file_path: str, caption: str) -> bool:
@@ -1432,11 +1446,16 @@ async def send_session_backup_via_bot_topic(client, session_name: str, file_path
     topic_id = await _get_or_create_topic_bot(forum_chat_id, "sessions", 0, title, meta_text)
     if topic_id is None:
         return False
+    staging_raw = os.getenv("TELEGRAM_STAGING_CHANNEL", "").strip()
+    if staging_raw:
+        ok = await _send_large_via_staging(client, forum_chat_id, topic_id, file_path, caption)
+        if ok:
+            return True
     size = os.path.getsize(file_path)
     if size <= 50 * 1024 * 1024:
         ok, desc = await _bot_send_document_to_topic(forum_chat_id, topic_id, file_path, caption)
         return bool(ok)
-    return await _send_large_via_staging(client, forum_chat_id, topic_id, file_path, caption)
+    return False
 
 # ============================================================
 # 14) GENERAL HELPERS
