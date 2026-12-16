@@ -2960,6 +2960,27 @@ def users_touch(user, force: bool = False) -> None:
     except Exception as exc:
         logger.debug("users_touch failed: %s", exc)
 
+# force_join_patched
+FORCE_JOIN_FILE = SYSTEM_DIR / "force_join.json"
+
+def force_join_load() -> dict:
+    try:
+        data = ConfigManager.load(FORCE_JOIN_FILE, {})
+        if isinstance(data, dict):
+            data.setdefault("enabled", True)
+            data.setdefault("channels", [])
+            data.setdefault("exempt_users", [])
+            return data
+    except Exception:
+        pass
+    return {"enabled": True, "channels": [], "exempt_users": []}
+
+def force_join_save(data: dict) -> None:
+    try:
+        ConfigManager.save(FORCE_JOIN_FILE, data)
+    except Exception as exc:
+        logger.warning("force_join_save failed: %s", exc)
+
 BACKUP_TOPICS_FILE = SYSTEM_DIR / "backup_topics.json"
 TOPICS_ENABLED = os.getenv("TELEGRAM_BACKUP_TOPICS", "1").strip() != "0"
 MAX_TOPIC_TITLE = 128
@@ -4392,16 +4413,114 @@ async def start_remote_bot():
         await client_manager.stop_all()
         is_bot_running = False
 
+    # force_join_patched panel helpers
+    async def _fj_is_member(chat_id, user_id) -> bool:
+        try:
+            member = await bot.get_chat_member(int(chat_id), int(user_id))
+            status = getattr(member, "status", None)
+            s = str(status).lower()
+            if "creator" in s or "administrator" in s:
+                return True
+            if "restricted" in s:
+                return bool(getattr(member, "is_member", False))
+            if "member" in s:
+                return True
+            return False
+        except Exception as exc:
+            logger.warning("Force-join check failed for chat=%s user=%s: %s", chat_id, user_id, exc)
+            return False
+
+    def _fj_user_exempt(uid: int) -> bool:
+        if int(uid) in REMOTE_ADMIN_IDS:
+            return True
+        cfg = force_join_load()
+        try:
+            exempt = cfg.get("exempt_users") or []
+            return int(uid) in {int(x) for x in exempt}
+        except Exception:
+            return False
+
+    async def _fj_missing_channels(uid: int) -> list:
+        cfg = force_join_load()
+        if not cfg.get("enabled", True):
+            return []
+        missing = []
+        for ch in cfg.get("channels") or []:
+            cid = ch.get("chat_id")
+            if cid is None:
+                continue
+            if not await _fj_is_member(cid, uid):
+                missing.append(ch)
+        return missing
+
+    async def _fj_screen(uid: int):
+        cfg = force_join_load()
+        channels = cfg.get("channels") or []
+        rows = []
+        for ch in channels:
+            link = ch.get("link")
+            if not link and ch.get("username"):
+                link = f"https://t.me/{str(ch['username']).lstrip('@')}"
+            title_raw = str(ch.get("title") or "کانال")
+            if link:
+                rows.append([InlineKeyboardButton(text=f"📢 عضویت در {title_raw[:60]}", url=link)])
+        rows.append([InlineKeyboardButton(text="✅ بررسی عضویت", callback_data="fj:check")])
+        markup = InlineKeyboardMarkup(inline_keyboard=rows)
+        lines = ["🔒 <b>عضویت اجباری</b>", "━━━━━━━━━━━━━━━━━━",
+                 "برای استفاده از ربات، ابتدا در کانال‌ها/گروه‌های زیر عضو شو:", ""]
+        for i, ch in enumerate(channels, 1):
+            lines.append(f"{i}. {_html.escape(str(ch.get('title') or ch.get('chat_id')))}")
+        return "\n".join(lines), markup
+
+    async def _fj_gate_message(message) -> bool:
+        if not message.from_user:
+            return True
+        uid = int(message.from_user.id)
+        if _fj_user_exempt(uid):
+            return True
+        missing = await _fj_missing_channels(uid)
+        if not missing:
+            return True
+        text, markup = await _fj_screen(uid)
+        try:
+            await bot.send_message(uid, text, reply_markup=markup)
+        except Exception:
+            pass
+        return False
+
+    async def _fj_gate_callback(callback) -> bool:
+        if not callback.from_user:
+            return True
+        uid = int(callback.from_user.id)
+        if _fj_user_exempt(uid):
+            return True
+        missing = await _fj_missing_channels(uid)
+        if not missing:
+            return True
+        text, markup = await _fj_screen(uid)
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except Exception:
+            try:
+                await bot.send_message(uid, text, reply_markup=markup)
+            except Exception:
+                pass
+        return False
+
     @dp.message(Command("start", "menu"))
     async def remote_start(message: Message):
         if not is_private_message(message) or not message.from_user:
             return
         users_touch(message.from_user, force=True)
+        if not await _fj_gate_message(message):
+            return
         await show_home_message(message)
 
     @dp.callback_query(F.data == "home")
     async def home_callback(callback: CallbackQuery):
         await safe_callback_answer(callback)
+        if not await _fj_gate_callback(callback):
+            return
         await edit_home(callback)
 
     @dp.callback_query(F.data == "logout")
@@ -4581,6 +4700,7 @@ async def start_remote_bot():
             [('مدیریت 2FA', 'admin_vault')],
             [(extra_gate_button_label(), 'ex:gate')],
             [('📢 پیام همگانی', 'broadcast_start')],
+            [('🔒 عضویت اجباری', 'fj:menu')],
             [('شروع سرویس', 'admin_start'), ('توقف سرویس', 'admin_stop')],
             [('بروزرسانی', 'admin')],
             [('خانه', 'home')],
@@ -4714,6 +4834,223 @@ async def start_remote_bot():
                 await home_text(),
                 reply_markup=home_keyboard(chat_id),
             )
+        except Exception:
+            pass
+
+    # force_join_patched handlers
+    def _fj_menu_markup():
+        cfg = force_join_load()
+        enabled = bool(cfg.get("enabled", True))
+        channels = cfg.get("channels") or []
+        exempt = cfg.get("exempt_users") or []
+        rows = []
+        rows.append([InlineKeyboardButton(
+            text=("🟢 فعال — برای خاموش کردن بزن" if enabled else "🔴 خاموش — برای روشن کردن بزن"),
+            callback_data="fj:toggle",
+        )])
+        rows.append([InlineKeyboardButton(
+            text=f"➕ افزودن کانال/گروه ({len(channels)})",
+            callback_data="fj:add",
+        )])
+        for ch in channels:
+            title = (str(ch.get("title") or ch.get("chat_id")))[:40]
+            rows.append([InlineKeyboardButton(
+                text=f"🗑 حذف: {title}",
+                callback_data=f"fj:rm:{ch.get('chat_id')}",
+            )])
+        rows.append([InlineKeyboardButton(
+            text=f"👤 لیست معاف‌ها ({len(exempt)})",
+            callback_data="fj:exempt",
+        )])
+        rows.append([InlineKeyboardButton(text="🔙 بازگشت به مدیریت", callback_data="admin")])
+        return InlineKeyboardMarkup(inline_keyboard=rows)
+
+    async def _fj_menu_text():
+        cfg = force_join_load()
+        enabled = bool(cfg.get("enabled", True))
+        channels = cfg.get("channels") or []
+        exempt = cfg.get("exempt_users") or []
+        lines = [
+            "🔒 <b>عضویت اجباری</b>",
+            "━━━━━━━━━━━━━━━━━━",
+            f"وضعیت: {'🟢 فعال' if enabled else '🔴 خاموش'}",
+            f"تعداد کانال/گروه: <b>{len(channels)}</b>",
+            f"تعداد معاف‌ها: <b>{len(exempt)}</b>",
+            "",
+            "کاربرانی که استارت می‌زنند باید عضو کانال‌ها/گروه‌های زیر باشند. ربات باید در آن‌ها ادمین باشد تا عضویت را چک کند. ادمین‌ها و لیست معاف‌ها نیازی به عضویت ندارند.",
+        ]
+        if channels:
+            lines.append("")
+            lines.append("<b>کانال‌ها/گروه‌ها:</b>")
+            for i, ch in enumerate(channels, 1):
+                lines.append(f"{i}. {_html.escape(str(ch.get('title') or '?'))} — <code>{_html.escape(str(ch.get('chat_id')))}</code>")
+        return "\n".join(lines)
+
+    @dp.callback_query(F.data == "fj:menu")
+    async def fj_menu_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        await safe_callback_answer(callback)
+        try:
+            await callback.message.edit_text(await _fj_menu_text(), reply_markup=_fj_menu_markup())
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data == "fj:toggle")
+    async def fj_toggle_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        cfg = force_join_load()
+        cfg["enabled"] = not bool(cfg.get("enabled", True))
+        force_join_save(cfg)
+        await safe_callback_answer(callback, "🟢 فعال شد" if cfg["enabled"] else "🔴 خاموش شد")
+        try:
+            await callback.message.edit_text(await _fj_menu_text(), reply_markup=_fj_menu_markup())
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data == "fj:add")
+    async def fj_add_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        await safe_callback_answer(callback)
+        chat_id = callback.from_user.id
+        await clear_remote_state(chat_id)
+        async with remote_state_lock:
+            remote_state[chat_id] = {
+                "step": "fj_add_channel",
+                "last_activity": time.monotonic(),
+            }
+        try:
+            await callback.message.edit_text(
+                "➕ <b>افزودن کانال/گروه</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "آیدی عددی (مثل <code>-1001234567890</code>) یا یوزرنیم (مثل <code>@mychannel</code>) را بفرست.\n\n"
+                "⚠️ ربات باید از قبل در آن کانال/گروه <b>ادمین</b> باشد تا بتواند عضویت را چک کند.",
+                reply_markup=cancel_inline_keyboard(),
+            )
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data.startswith("fj:rm:"))
+    async def fj_rm_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        raw = str(callback.data.split(":", 2)[-1])
+        cfg = force_join_load()
+        before = len(cfg.get("channels") or [])
+        cfg["channels"] = [c for c in (cfg.get("channels") or []) if str(c.get("chat_id")) != str(raw)]
+        after = len(cfg["channels"])
+        force_join_save(cfg)
+        await safe_callback_answer(callback, "حذف شد" if after < before else "یافت نشد")
+        try:
+            await callback.message.edit_text(await _fj_menu_text(), reply_markup=_fj_menu_markup())
+        except Exception:
+            pass
+
+    def _fj_exempt_screen(exempt):
+        lines = ["👤 <b>لیست معاف‌ها</b>", "━━━━━━━━━━━━━━━━━━"]
+        if not exempt:
+            lines.append("خالی است.")
+        else:
+            for x in exempt:
+                lines.append(f"• <code>{x}</code>")
+        lines.append("")
+        lines.append("این آیدی‌ها (علاوه بر ادمین‌ها) نیازی به عضویت در کانال‌ها ندارند.")
+        rows = []
+        for x in exempt:
+            rows.append([InlineKeyboardButton(text=f"🗑 حذف {x}", callback_data=f"fj:exempt_rm:{x}")])
+        rows.append([InlineKeyboardButton(text="➕ افزودن آیدی", callback_data="fj:exempt_add")])
+        rows.append([InlineKeyboardButton(text="🔙 بازگشت", callback_data="fj:menu")])
+        return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    @dp.callback_query(F.data == "fj:exempt")
+    async def fj_exempt_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        await safe_callback_answer(callback)
+        cfg = force_join_load()
+        text, markup = _fj_exempt_screen(cfg.get("exempt_users") or [])
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data == "fj:exempt_add")
+    async def fj_exempt_add_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        await safe_callback_answer(callback)
+        chat_id = callback.from_user.id
+        await clear_remote_state(chat_id)
+        async with remote_state_lock:
+            remote_state[chat_id] = {
+                "step": "fj_add_exempt",
+                "last_activity": time.monotonic(),
+            }
+        try:
+            await callback.message.edit_text(
+                "👤 <b>افزودن به لیست معاف‌ها</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                "آیدی عددی کاربر را بفرست (مثلاً <code>123456789</code>).",
+                reply_markup=cancel_inline_keyboard(),
+            )
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data.startswith("fj:exempt_rm:"))
+    async def fj_exempt_rm_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        raw = str(callback.data.split(":", 2)[-1])
+        try:
+            target = int(raw)
+        except Exception:
+            await safe_callback_answer(callback, "آیدی نامعتبر")
+            return
+        cfg = force_join_load()
+        before = len(cfg.get("exempt_users") or [])
+        cfg["exempt_users"] = [int(x) for x in (cfg.get("exempt_users") or []) if int(x) != target]
+        after = len(cfg["exempt_users"])
+        force_join_save(cfg)
+        await safe_callback_answer(callback, "حذف شد" if after < before else "یافت نشد")
+        text, markup = _fj_exempt_screen(cfg.get("exempt_users") or [])
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data == "fj:check")
+    async def fj_check_callback(callback: CallbackQuery):
+        if not callback.from_user:
+            return
+        uid = int(callback.from_user.id)
+        if _fj_user_exempt(uid):
+            await safe_callback_answer(callback, "✅")
+            try:
+                await callback.message.edit_text(await home_text(), reply_markup=home_keyboard(uid))
+            except Exception:
+                pass
+            return
+        missing = await _fj_missing_channels(uid)
+        if missing:
+            await safe_callback_answer(callback, "هنوز عضو همه کانال‌ها نشده‌ای", show_alert=True)
+            text, markup = await _fj_screen(uid)
+            try:
+                await callback.message.edit_text(text, reply_markup=markup)
+            except Exception:
+                pass
+            return
+        await safe_callback_answer(callback, "✅ عضویت تأیید شد")
+        try:
+            await callback.message.edit_text(await home_text(), reply_markup=home_keyboard(uid))
         except Exception:
             pass
 
@@ -5095,6 +5432,144 @@ async def start_remote_bot():
             return
 
         step = state.get("step")
+
+        if step == "fj_add_channel":
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            raw = (raw_text or "").strip()
+            if not raw:
+                await bot.send_message(chat_id, "⚠ آیدی یا یوزرنیم را بفرست.", reply_markup=cancel_inline_keyboard())
+                return
+            try:
+                if raw.lstrip("-").isdigit():
+                    ent = await bot.get_chat(int(raw))
+                else:
+                    ent = await bot.get_chat(raw if raw.startswith("@") else f"@{raw}")
+                title = getattr(ent, "title", None) or getattr(ent, "username", None) or str(getattr(ent, "id", raw))
+                uname = getattr(ent, "username", None) or ""
+                cid = getattr(ent, "id", None)
+            except Exception as exc:
+                await bot.send_message(
+                    chat_id,
+                    f"❌ کانال/گروه پیدا نشد:\n<code>{_html.escape(str(exc)[:200])}</code>",
+                    reply_markup=cancel_inline_keyboard(),
+                )
+                return
+            if cid is None:
+                await bot.send_message(chat_id, "❌ آیدی دریافت نشد.", reply_markup=cancel_inline_keyboard())
+                return
+            cfg = force_join_load()
+            channels = cfg.get("channels") or []
+            if any(str(c.get("chat_id")) == str(cid) for c in channels):
+                await bot.send_message(chat_id, "ℹ این کانال/گروه قبلاً اضافه شده است.")
+                await clear_remote_state(chat_id)
+                await bot.send_message(chat_id, await _fj_menu_text(), reply_markup=_fj_menu_markup())
+                return
+            try:
+                bot_id = int(bot.id)
+            except Exception:
+                try:
+                    me_obj = await bot.me()
+                    bot_id = int(me_obj.id)
+                except Exception:
+                    bot_id = None
+            is_bot_admin = False
+            if bot_id:
+                try:
+                    bm = await bot.get_chat_member(int(cid), bot_id)
+                    bs = str(getattr(bm, "status", "")).lower()
+                    is_bot_admin = ("administrator" in bs or "creator" in bs)
+                except Exception:
+                    is_bot_admin = False
+            if not is_bot_admin:
+                await bot.send_message(
+                    chat_id,
+                    f"⚠ ربات در <b>{_html.escape(str(title))}</b> ادمین نیست.\n"
+                    "لطفاً ربات را در آن کانال/گروه ادمین کن (با دسترسی دیدن اعضا) و دوباره همان آیدی را بفرست.",
+                    reply_markup=cancel_inline_keyboard(),
+                )
+                return
+            link = f"https://t.me/{uname.lstrip('@')}" if uname else None
+            if not link:
+                async with remote_state_lock:
+                    state["step"] = "fj_add_link"
+                    state["fj_partial"] = {"chat_id": int(cid), "title": title, "username": uname}
+                    state["last_activity"] = time.monotonic()
+                await bot.send_message(
+                    chat_id,
+                    f"🔗 <b>لینک دعوت</b>\n"
+                    f"این کانال/گروه یوزرنیم عمومی ندارد. یک لینک دعوت (t.me/...) بساز و بفرست.\n"
+                    f"کانال: {_html.escape(str(title))} (<code>{cid}</code>)",
+                    reply_markup=cancel_inline_keyboard(),
+                )
+                return
+            channels.append({"chat_id": int(cid), "title": title, "username": uname, "link": link})
+            cfg["channels"] = channels
+            force_join_save(cfg)
+            await clear_remote_state(chat_id)
+            await bot.send_message(chat_id, f"✅ <b>{_html.escape(str(title))}</b> اضافه شد.")
+            await bot.send_message(chat_id, await _fj_menu_text(), reply_markup=_fj_menu_markup())
+            return
+
+        if step == "fj_add_link":
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            raw = (raw_text or "").strip()
+            if not (raw.lower().startswith("http://") or raw.lower().startswith("https://")):
+                await bot.send_message(chat_id, "⚠ لینک نامعتبر. لینک باید با http/https شروع شود.", reply_markup=cancel_inline_keyboard())
+                return
+            partial = state.get("fj_partial") or {}
+            cid = partial.get("chat_id")
+            title = partial.get("title") or "کانال"
+            if cid is None:
+                await clear_remote_state(chat_id)
+                await bot.send_message(chat_id, "❌ خطا در ذخیره‌سازی.")
+                return
+            cfg = force_join_load()
+            channels = cfg.get("channels") or []
+            if any(str(c.get("chat_id")) == str(cid) for c in channels):
+                await clear_remote_state(chat_id)
+                await bot.send_message(chat_id, "ℹ این کانال/گروه قبلاً اضافه شده است.")
+                return
+            channels.append({"chat_id": int(cid), "title": title, "username": partial.get("username") or "", "link": raw})
+            cfg["channels"] = channels
+            force_join_save(cfg)
+            await clear_remote_state(chat_id)
+            await bot.send_message(chat_id, f"✅ <b>{_html.escape(str(title))}</b> اضافه شد.")
+            await bot.send_message(chat_id, await _fj_menu_text(), reply_markup=_fj_menu_markup())
+            return
+
+        if step == "fj_add_exempt":
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            raw = (raw_text or "").strip()
+            try:
+                uid_add = int(raw)
+                if uid_add <= 0:
+                    raise ValueError
+            except Exception:
+                await bot.send_message(chat_id, "⚠ آیدی عددی معتبر بفرست.", reply_markup=cancel_inline_keyboard())
+                return
+            cfg = force_join_load()
+            exempt = [int(x) for x in (cfg.get("exempt_users") or [])]
+            if uid_add in exempt:
+                await bot.send_message(chat_id, "ℹ این آیدی قبلاً در لیست است.")
+                await clear_remote_state(chat_id)
+                return
+            exempt.append(uid_add)
+            cfg["exempt_users"] = exempt
+            force_join_save(cfg)
+            await clear_remote_state(chat_id)
+            await bot.send_message(chat_id, f"✅ <code>{uid_add}</code> اضافه شد.")
+            await bot.send_message(chat_id, await _fj_menu_text(), reply_markup=_fj_menu_markup())
+            return
+
         if step == "broadcast_text":
             try:
                 await message.delete()
