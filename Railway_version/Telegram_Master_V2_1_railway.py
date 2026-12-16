@@ -1027,6 +1027,27 @@ async def get_backup_channel(
         else:
             entity = await client.get_entity(channel_input)
 
+        # fresh_backup_entity_patched: force-refresh from Telegram API to avoid stale forum=False cache
+        try:
+            from telethon.tl import types as _tl_types, functions as _tl_functions
+            if hasattr(entity, "access_hash") and getattr(entity, "access_hash", None) is not None:
+                _inp = _tl_types.InputChannel(entity.id, entity.access_hash)
+            else:
+                _inp = await client.get_input_entity(entity)
+            _fresh = await client(_tl_functions.channels.GetChannelsRequest([_inp]))
+            if getattr(_fresh, "chats", None):
+                entity = _fresh.chats[0]
+                logger.info(
+                    "Backup destination refreshed: id=%s title=%r forum=%s megagroup=%s broadcast=%s",
+                    getattr(entity, "id", None),
+                    getattr(entity, "title", None),
+                    getattr(entity, "forum", None),
+                    getattr(entity, "megagroup", None),
+                    getattr(entity, "broadcast", None),
+                )
+        except Exception as _ref_exc:
+            logger.warning("Could not refresh backup destination (%s: %s); using cached entity.", type(_ref_exc).__name__, _ref_exc)
+
         backup_channel_entity = entity
         backup_channel_input_cached = channel_input
 
@@ -2568,10 +2589,22 @@ async def _is_forum_destination(client, entity) -> bool:
             await client(functions.channels.ToggleForumRequest(channel=entity, enabled=True))
             is_forum = True
             logger.info("Backup destination: Topics turned on for group %s.", bare)
-        except Exception:
-            pass
+        except Exception as _tog_exc:
+            logger.warning(
+                "Could not turn on Topics for group %s (%s: %s); enable Topics manually in Telegram group settings.",
+                bare, type(_tog_exc).__name__, _tog_exc,
+            )
 
     _forum_cache[bare] = {"forum": is_forum, "t": time.monotonic()}
+    if not is_forum:
+        logger.info(
+            "Backup destination check: id=%s title=%r forum=%s megagroup=%s broadcast=%s",
+            getattr(entity, "id", None),
+            getattr(entity, "title", None),
+            getattr(entity, "forum", None),
+            getattr(entity, "megagroup", None),
+            getattr(entity, "broadcast", None),
+        )
     if not is_forum and bare not in _topic_warned_groups:
         _topic_warned_groups.add(bare)
         kind = "a broadcast channel" if getattr(entity, "broadcast", False) else "a group with Topics off"
