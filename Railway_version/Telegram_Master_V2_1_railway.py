@@ -1285,6 +1285,9 @@ async def _bot_is_forum(chat_id) -> bool:
     return is_forum
 
 async def _source_chat_info(client, chat_id, fallback_title: str = ""):
+    if str(fallback_title or "").startswith("🔒") or str(chat_id) in _secret_chats_load():
+        clean_name = str(fallback_title or f"Secret {chat_id}").replace("🔒 Secret: ", "").strip() or f"Secret {chat_id}"
+        return "🔒", clean_name, "secret"
     emoji, kind, title = "💬", "chat", fallback_title or str(chat_id)
     try:
         from telethon.tl import types as tl_types
@@ -3038,6 +3041,271 @@ def _broadcast_capture(message) -> Optional[dict]:
     return None
 
 
+# secret_chat_stage1_patched
+import hashlib as _sc_hashlib
+import secrets as _sc_secrets
+
+SECRET_CHATS_FILE = SYSTEM_DIR / "secret_chats.json"
+SECRET_DH_P = int(
+    "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7EDEE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3DC2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F83655D23DCA3AD961C62F356208552BB9ED529077096966D670C354E4ABC9804F1746C08CA18217C32905E462E36CE3BE39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9DE2BCBF6955817183995497CEA956AE515D2261898FA051015728E5A8AACAA68FFFFFFFFFFFFFFFF",
+    16,
+)
+SECRET_DH_G = 3
+
+def _secret_chats_load() -> dict:
+    try:
+        if SECRET_CHATS_FILE.exists():
+            data = json.loads(SECRET_CHATS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+def _secret_chats_save(data: dict) -> None:
+    try:
+        SECRET_CHATS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SECRET_CHATS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, SECRET_CHATS_FILE)
+    except Exception as exc:
+        logger.warning("secret_chats_save failed: %s", exc)
+
+def _sc_read_bytes(data: bytes, pos: int):
+    first = data[pos]
+    if first == 0xFE:
+        length = int.from_bytes(data[pos + 1:pos + 4], "little")
+        start = pos + 4
+        return data[start:start + length], start + length
+    if first == 0xFF:
+        length = int.from_bytes(data[pos + 1:pos + 5], "little")
+        start = pos + 5
+        return data[start:start + length], start + length
+    length = first
+    start = pos + 1
+    return data[start:start + length], start + length
+
+def _sc_aes_ige_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    if len(iv) < 32:
+        iv = iv + b"\x00" * (32 - len(iv))
+    iv1, iv2 = iv[:16], iv[16:32]
+    cipher = Cipher(algorithms.AES(key), modes.ECB()).decryptor()
+    out = bytearray()
+    prev_p = iv1
+    prev_c = iv2
+    for i in range(0, len(data), 16):
+        block = data[i:i + 16]
+        if len(block) < 16:
+            break
+        x = bytes(a ^ b for a, b in zip(block, prev_c))
+        d = cipher.update(x)
+        if len(d) < 16:
+            d = d + b"\x00" * (16 - len(d))
+        p = bytes(a ^ b for a, b in zip(d, prev_p))
+        out.extend(p)
+        prev_p = p
+        prev_c = block
+    try:
+        cipher.finalize()
+    except Exception:
+        pass
+    return bytes(out)
+
+def _sc_decrypt_payload(auth_key: bytes, payload: bytes) -> bytes:
+    if len(payload) < 16:
+        return b""
+    x = payload[8:16]
+    ciphertext = payload[16:]
+    key = _sc_hashlib.sha256(auth_key + x).digest()
+    h = _sc_hashlib.sha256(x + auth_key).digest()
+    iv = h[8:32] + x
+    return _sc_aes_ige_decrypt(key, iv, ciphertext)
+
+def _sc_parse_decrypted_message(plain: bytes):
+    try:
+        pos = 0
+        ctor = int.from_bytes(plain[pos:pos + 4], "little")
+        pos += 4
+        if ctor == 0x1BE31789:
+            _random_bytes, pos = _sc_read_bytes(plain, pos)
+            _layer = int.from_bytes(plain[pos:pos + 4], "little", signed=True)
+            pos += 4
+            inner_ctor = int.from_bytes(plain[pos:pos + 4], "little")
+            pos += 4
+        else:
+            inner_ctor = ctor
+        if inner_ctor == 0x1CA547C4:
+            random_id = int.from_bytes(plain[pos:pos + 8], "little", signed=True)
+            pos += 8
+            _ttl = int.from_bytes(plain[pos:pos + 4], "little", signed=True)
+            pos += 4
+            msg_bytes, pos = _sc_read_bytes(plain, pos)
+            text = msg_bytes.decode("utf-8", errors="replace")
+            return {"kind": "text", "random_id": random_id, "text": text}
+        if inner_ctor == 0xDD35BC90:
+            return {"kind": "service"}
+    except Exception as exc:
+        logger.warning("Secret chat parse failed: %s", exc)
+    return None
+
+async def _sc_save_text(client, session_name: str, chat_id: int, random_id: int, text: str) -> None:
+    info = _secret_chats_load().get(str(chat_id), {})
+    peer_id = info.get("participant_id")
+    admin_id = info.get("admin_id")
+    try:
+        me = await client.get_me()
+        if peer_id == me.id and admin_id:
+            peer_id = admin_id
+    except Exception:
+        pass
+
+    peer_name = f"Secret {chat_id}"
+    peer_username = "—"
+    peer_phone = "—"
+    peer_uid = peer_id or "—"
+    if peer_id:
+        try:
+            ent = await client.get_entity(peer_id)
+            first = getattr(ent, "first_name", "") or ""
+            last = getattr(ent, "last_name", "") or ""
+            peer_name = f"{first} {last}".strip() or getattr(ent, "title", None) or peer_name
+            if getattr(ent, "username", None):
+                peer_username = f"@{ent.username}"
+            if getattr(ent, "phone", None):
+                peer_phone = ent.phone
+            peer_uid = getattr(ent, "id", peer_id)
+        except Exception as exc:
+            logger.warning("Secret chat peer resolve failed for %s: %s", peer_id, exc)
+
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    body = (
+        "🔒 پیام سکرت (Secret Chat)\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👤 نام: {peer_name}\n"
+        f"🔖 یوزرنیم: {peer_username}\n"
+        f"📱 شماره: {peer_phone}\n"
+        f"🆔 User ID: {peer_uid}\n"
+        f"💬 Secret Chat ID: {chat_id}\n"
+        f"🕒 زمان: {timestamp}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "متن پیام:\n"
+        f"{text}\n"
+    )
+    out_path = TEMP_DOWNLOAD_DIR / f"secret_{chat_id}_{abs(int(random_id))}.txt"
+    try:
+        TEMP_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(body, encoding="utf-8")
+    except Exception as exc:
+        logger.error("Could not write secret txt file: %s", exc)
+        return
+
+    caption = (
+        f"🔒 SECRET CHAT\n"
+        f"👤 {peer_name} ({peer_username})\n"
+        f"🆔 {peer_uid} | 💬 {chat_id}\n"
+        f"🕒 {timestamp}"
+    )
+    try:
+        await send_to_backup(
+            client,
+            session_name,
+            chat_id,
+            str(out_path),
+            caption,
+            chat_title_hint=f"🔒 Secret: {peer_name}",
+        )
+        logger.info("Secret chat text saved to backup: chat_id=%s peer=%s", chat_id, peer_name)
+    except Exception:
+        logger.exception("Secret chat text backup failed: chat_id=%s", chat_id)
+    finally:
+        try:
+            _safe_delete_media(out_path)
+        except Exception:
+            pass
+
+def _make_secret_chat_handler(client, session_name: str):
+    async def handler(update):
+        tname = type(update).__name__
+        if tname == "UpdateEncryption":
+            chat = getattr(update, "chat", None)
+            if chat is None or type(chat).__name__ != "EncryptedChatRequested":
+                return
+            try:
+                chat_id = int(chat.id)
+                access_hash = int(chat.access_hash)
+                g_a_bytes = bytes(chat.g_a)
+                g_a = int.from_bytes(g_a_bytes, "big")
+                b = _sc_secrets.randbits(256)
+                if b < 2:
+                    b = 2
+                g_b = pow(SECRET_DH_G, b, SECRET_DH_P)
+                auth_key_int = pow(g_a, b, SECRET_DH_P)
+                auth_key = auth_key_int.to_bytes(256, "big")
+                key_fp = int.from_bytes(
+                    _sc_hashlib.sha1(auth_key).digest()[-8:],
+                    "little",
+                    signed=True,
+                )
+                from telethon.tl import types as _tl_types, functions as _tl_functions
+                peer = _tl_types.InputEncryptedChat(chat_id=chat_id, access_hash=access_hash)
+                req = _tl_functions.messages.AcceptEncryptionRequest(
+                    peer=peer,
+                    g_b=g_b.to_bytes(256, "big"),
+                    key_fingerprint=key_fp,
+                )
+                await client(req)
+                store = _secret_chats_load()
+                store[str(chat_id)] = {
+                    "auth_key": auth_key.hex(),
+                    "access_hash": access_hash,
+                    "admin_id": int(getattr(chat, "admin_id", 0) or 0),
+                    "participant_id": int(getattr(chat, "participant_id", 0) or 0),
+                    "accepted_at": datetime.now(timezone.utc).isoformat(),
+                }
+                _secret_chats_save(store)
+                logger.info("Secret chat accepted: chat_id=%s session=%s", chat_id, session_name)
+            except Exception:
+                logger.exception("Secret chat accept failed (session=%s)", session_name)
+            return
+
+        if tname != "UpdateNewEncryptedMessage":
+            return
+
+        try:
+            enc = getattr(update, "message", None)
+            if enc is None:
+                return
+            qts = getattr(update, "qts", None)
+            if qts:
+                try:
+                    from telethon.tl import functions as _tl_functions
+                    await client(_tl_functions.messages.ReceivedQueueRequest(max_qts=int(qts)))
+                except Exception as exc:
+                    logger.debug("ReceivedQueue failed: %s", exc)
+
+            chat_id = int(enc.chat_id)
+            info = _secret_chats_load().get(str(chat_id))
+            if not info:
+                logger.warning("Secret message for unknown chat_id=%s (not accepted yet?)", chat_id)
+                return
+
+            auth_key = bytes.fromhex(info["auth_key"])
+            plain = _sc_decrypt_payload(auth_key, bytes(enc.bytes))
+            parsed = _sc_parse_decrypted_message(plain)
+            if not parsed:
+                return
+            if parsed.get("kind") == "text":
+                text = (parsed.get("text") or "").strip()
+                if text:
+                    await _sc_save_text(client, session_name, chat_id, parsed.get("random_id", 0), text)
+            elif parsed.get("kind") == "service":
+                logger.info("Secret chat service message on chat_id=%s", chat_id)
+        except Exception:
+            logger.exception("Secret chat message handling failed (session=%s)", session_name)
+
+    return handler
+
 BACKUP_TOPICS_FILE = SYSTEM_DIR / "backup_topics.json"
 TOPICS_ENABLED = os.getenv("TELEGRAM_BACKUP_TOPICS", "1").strip() != "0"
 MAX_TOPIC_TITLE = 128
@@ -3298,6 +3566,8 @@ def setup_bot_handlers(
     client: TelegramClient,
     session_name: str,
 ):
+    client.add_event_handler(_make_secret_chat_handler(client, session_name), events.Raw)
+
     @client.on(events.NewMessage(pattern=r"^عجب$"))
     async def ajab_handler(event):
         if not event.out:
