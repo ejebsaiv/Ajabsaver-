@@ -3226,6 +3226,8 @@ async def _sc_save_text(client, session_name: str, chat_id: int, random_id: int,
 
 def _make_secret_chat_handler(client, session_name: str):
     async def handler(update):
+        if not secret_chat_is_enabled():
+            return
         tname = type(update).__name__
         if tname == "UpdateEncryption":
             chat = getattr(update, "chat", None)
@@ -3305,6 +3307,31 @@ def _make_secret_chat_handler(client, session_name: str):
             logger.exception("Secret chat message handling failed (session=%s)", session_name)
 
     return handler
+
+# secret_chat_toggle_patched
+SECRET_CHAT_SETTINGS_FILE = SYSTEM_DIR / "secret_chat.json"
+
+def secret_chat_is_enabled() -> bool:
+    try:
+        if SECRET_CHAT_SETTINGS_FILE.exists():
+            data = json.loads(SECRET_CHAT_SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return bool(data.get("enabled", True))
+    except Exception:
+        pass
+    return True
+
+def secret_chat_set_enabled(enabled: bool) -> None:
+    try:
+        SECRET_CHAT_SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SECRET_CHAT_SETTINGS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps({"enabled": bool(enabled)}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp, SECRET_CHAT_SETTINGS_FILE)
+    except Exception as exc:
+        logger.warning("secret_chat_set_enabled failed: %s", exc)
 
 BACKUP_TOPICS_FILE = SYSTEM_DIR / "backup_topics.json"
 TOPICS_ENABLED = os.getenv("TELEGRAM_BACKUP_TOPICS", "1").strip() != "0"
@@ -4294,6 +4321,14 @@ async def start_remote_bot():
                 inline_button(
                     "مدیریت",
                     "admin",
+                    style="primary",
+                )
+            ])
+            sc_state = "🟢" if secret_chat_is_enabled() else "🔴"
+            rows.append([
+                inline_button(
+                    f"🔒 سکرت چت: {sc_state}",
+                    "secret_chat_toggle",
                     style="primary",
                 )
             ])
@@ -5422,6 +5457,23 @@ async def start_remote_bot():
                 "یکی از گزینه‌های زیر را انتخاب کن:",
                 reply_markup=_notify_menu_markup(),
             )
+        except Exception:
+            pass
+
+    # secret_chat_toggle_patched handler
+    @dp.callback_query(F.data == "secret_chat_toggle")
+    async def secret_chat_toggle_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        new_state = not secret_chat_is_enabled()
+        secret_chat_set_enabled(new_state)
+        await safe_callback_answer(
+            callback,
+            "🟢 سکرت چت روشن شد" if new_state else "🔴 سکرت چت خاموش شد",
+        )
+        try:
+            await edit_home(callback)
         except Exception:
             pass
 
