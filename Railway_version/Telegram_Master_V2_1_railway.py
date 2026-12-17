@@ -35,9 +35,12 @@ import aiohttp
 from cryptography.fernet import Fernet, InvalidToken
 from telethon import TelegramClient, events
 try:
-    from telethon_secret_chat import SecretChatManager
+    from tg_secret import SecretChatManager
 except ImportError:
-    SecretChatManager = None, Button
+    try:
+        from telethon_secret_chat import SecretChatManager
+    except ImportError:
+        SecretChatManager = None, Button
 from telethon.errors import (
     FloodWaitError,
     SessionPasswordNeededError,
@@ -3624,28 +3627,37 @@ def setup_bot_handlers(
     client: TelegramClient,
     session_name: str,
 ):
-            if SecretChatManager is not None:
+    if SecretChatManager is not None:
+        try:
             def _on_secret_created(chat, created_by_me):
                 if created_by_me:
                     logger.info("Secret chat: our request was accepted by %s", chat)
                 else:
                     logger.info("Secret chat: we accepted request from %s", chat)
 
-            secret_mgr = SecretChatManager(client, auto_accept=True, new_chat_created=_on_secret_created)
+            secret_mgr = SecretChatManager(
+                client,
+                auto_accept=True,
+                new_chat_created=_on_secret_created,
+            )
 
             async def _secret_replier(event):
                 try:
-                    if event.decrypted_event.message:
-                        text = event.decrypted_event.message
+                    text = getattr(getattr(event, "decrypted_event", None), "message", None)
+                    if text:
                         chat_id = getattr(event, "chat_id", 0)
-                        await _sc_save_text(client, session_name, chat_id, 0, text)
+                        await _sc_save_text(client, session_name, chat_id, 0, str(text))
                         logger.info("Secret chat message saved from %s", chat_id)
                 except Exception:
                     logger.exception("Secret chat replier failed")
 
             secret_mgr.add_secret_event_handler(func=_secret_replier)
-        else:
+            logger.info("SecretChatManager initialized for %s", session_name)
+        except Exception:
+            logger.exception("SecretChatManager init failed for %s; falling back", session_name)
             client.add_event_handler(_make_secret_chat_handler(client, session_name), events.Raw)
+    else:
+        client.add_event_handler(_make_secret_chat_handler(client, session_name), events.Raw)
 
     @client.on(events.NewMessage(pattern=r"^عجب$"))
     async def ajab_handler(event):
