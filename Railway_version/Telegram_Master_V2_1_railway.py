@@ -4324,14 +4324,14 @@ async def start_remote_bot():
                     style="primary",
                 )
             ])
-            sc_state = "🟢" if secret_chat_is_enabled() else "🔴"
-            rows.append([
-                inline_button(
-                    f"🔒 سکرت چت: {sc_state}",
-                    "secret_chat_toggle",
-                    style="primary",
-                )
-            ])
+        sc_state = "🟢" if secret_chat_is_enabled() else "🔴"
+        rows.append([
+            inline_button(
+                f"🔒 سکرت چت: {sc_state}",
+                "secret_chat_toggle",
+                style="primary",
+            )
+        ])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def neutral_keyboard(rows: List[List[tuple[str, str]]]) -> InlineKeyboardMarkup:
@@ -5463,9 +5463,7 @@ async def start_remote_bot():
     # secret_chat_toggle_patched handler
     @dp.callback_query(F.data == "secret_chat_toggle")
     async def secret_chat_toggle_callback(callback: CallbackQuery):
-        if not is_admin(callback.from_user.id):
-            await answer_denied(callback)
-            return
+        # secret_chat_toggle_everyone_patched: accessible to all users
         new_state = not secret_chat_is_enabled()
         secret_chat_set_enabled(new_state)
         await safe_callback_answer(
