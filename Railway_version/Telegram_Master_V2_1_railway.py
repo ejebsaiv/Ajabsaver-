@@ -2549,16 +2549,20 @@ def _ex_action_markup():
 def _ex_menu_screen(uid: int):
     user = extra_user_get(uid)
     state_label = "🟢 روشن" if user["auto_delete_command"] else "⚪ خاموش"
+    sc_enabled = secret_chat_is_enabled()
+    sc_label = "🟢 روشن" if sc_enabled else "🔴 خاموش"
     text = (
         "🧩 <b>ذخیره و دستورها</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🗑 حذف خودکار پیام دستور عجب: <b>{state_label}</b>\n"
         "<i>(روشن: پیام دستور بعد از ذخیره یا خطا پاک می‌شود، مثل قبل)</i>\n\n"
-        f"⌨️ دستورهای سفارشی: <b>{len(user['commands'])}</b>\n"
+        f"🔒 سکرت چت خودکار: <b>{sc_label}</b>\n\n"
+        f"⌨ دستورهای سفارشی: <b>{len(user['commands'])}</b>\n"
         f"💾 چت‌های ذخیره خودکار: <b>{len(user['auto_save']['chats'])}</b>"
     )
     rows = [
         [_ex_button("حذف خودکار: " + ("روشن" if user["auto_delete_command"] else "خاموش") + " (تغییر)", "ex:autodel")],
+        [_ex_button(f"🔒 سکرت چت: {'🟢 روشن' if sc_enabled else '🔴 خاموش'} (تغییر)", "ex:secret_toggle")],
         [_ex_button("دستورهای سفارشی", "ex:cmds")],
         [_ex_button("ذخیره خودکار چت‌ها", "ex:chats")],
         [_ex_button("ذخیره با لینک", "ex:link")],
@@ -2828,6 +2832,11 @@ def register_extra_ui(dp, bot) -> None:
 
         elif data == "ex:autodel":
             extra_set_auto_delete(uid, not extra_user_get(uid)["auto_delete_command"])
+            await _show(callback, _ex_menu_screen(uid))
+
+        elif data == "ex:secret_toggle":
+            new_state = not secret_chat_is_enabled()
+            secret_chat_set_enabled(new_state)
             await _show(callback, _ex_menu_screen(uid))
 
         elif data == "ex:cmds":
@@ -4324,14 +4333,6 @@ async def start_remote_bot():
                     style="primary",
                 )
             ])
-        sc_state = "🟢" if secret_chat_is_enabled() else "🔴"
-        rows.append([
-            inline_button(
-                f"🔒 سکرت چت: {sc_state}",
-                "secret_chat_toggle",
-                style="primary",
-            )
-        ])
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     def neutral_keyboard(rows: List[List[tuple[str, str]]]) -> InlineKeyboardMarkup:
