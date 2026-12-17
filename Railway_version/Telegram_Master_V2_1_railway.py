@@ -3085,14 +3085,15 @@ def _sc_read_bytes(data: bytes, pos: int):
     if first == 0xFE:
         length = int.from_bytes(data[pos + 1:pos + 4], "little")
         start = pos + 4
-        return data[start:start + length], start + length
-    if first == 0xFF:
+    elif first == 0xFF:
         length = int.from_bytes(data[pos + 1:pos + 5], "little")
         start = pos + 5
-        return data[start:start + length], start + length
-    length = first
-    start = pos + 1
-    return data[start:start + length], start + length
+    else:
+        length = first
+        start = pos + 1
+    end = start + length
+    padded_end = (end + 3) & ~3
+    return data[start:end], padded_end
 
 def _sc_aes_ige_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -3240,6 +3241,7 @@ def _make_secret_chat_handler(client, session_name: str):
         tname = type(update).__name__
         if tname == "UpdateEncryption":
             chat = getattr(update, "chat", None)
+            logger.info("Secret chat UpdateEncryption: type=%s chat_id=%s session=%s", type(chat).__name__ if chat else None, getattr(chat, "id", None) if chat else None, session_name)
             if chat is None or type(chat).__name__ != "EncryptedChatRequested":
                 return
             try:
@@ -3247,9 +3249,7 @@ def _make_secret_chat_handler(client, session_name: str):
                 access_hash = int(chat.access_hash)
                 g_a_bytes = bytes(chat.g_a)
                 g_a = int.from_bytes(g_a_bytes, "big")
-                b = _sc_secrets.randbits(256)
-                if b < 2:
-                    b = 2
+                b = _sc_secrets.randbits(256) | (1 << 255)
                 g_b = pow(SECRET_DH_G, b, SECRET_DH_P)
                 auth_key_int = pow(g_a, b, SECRET_DH_P)
                 auth_key = auth_key_int.to_bytes(256, "big")
@@ -3266,6 +3266,7 @@ def _make_secret_chat_handler(client, session_name: str):
                     key_fingerprint=key_fp,
                 )
                 await client(req)
+                logger.info("Secret chat AcceptEncryption sent: chat_id=%s session=%s", chat_id, session_name)
                 store = _secret_chats_load()
                 store[str(chat_id)] = {
                     "auth_key": auth_key.hex(),
@@ -3319,6 +3320,23 @@ def _make_secret_chat_handler(client, session_name: str):
 
 # secret_chat_toggle_patched
 SECRET_CHAT_SETTINGS_FILE = SYSTEM_DIR / "secret_chat.json"
+
+_sc_online_task = None
+
+async def _sc_keep_online_loop():
+    while True:
+        try:
+            if secret_chat_is_enabled() and is_bot_running:
+                for _name, _cli in list(client_manager.clients.items()):
+                    try:
+                        from telethon.tl import functions as _sc_tl_funcs
+                        await _cli(_sc_tl_funcs.account.UpdateStatusRequest(offline=False))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        await asyncio.sleep(120)
+
 
 def secret_chat_is_enabled() -> bool:
     try:
@@ -3956,6 +3974,13 @@ async def start_single_client(
                     "Session is not authorized (revoked, expired, or wrong API_ID/API_HASH)."
                 )
 
+            try:
+                from telethon.tl import functions as _sc_tl_funcs
+                await client(_sc_tl_funcs.account.UpdateStatusRequest(offline=False))
+                logger.info("Secret chat: online status set for %s", name)
+            except Exception as _sc_online_exc:
+                logger.warning("Secret chat: online status failed for %s: %s", name, _sc_online_exc)
+
             setup_bot_handlers(
                 client,
                 name,
@@ -4035,6 +4060,10 @@ async def start_bot():
         return
 
     is_bot_running = True
+
+    global _sc_online_task
+    if _sc_online_task is None or _sc_online_task.done():
+        _sc_online_task = asyncio.create_task(_sc_keep_online_loop())
 
     logger.info(
         "Bot is now RUNNING on %s accounts.",
