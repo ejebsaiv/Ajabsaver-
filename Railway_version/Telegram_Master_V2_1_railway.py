@@ -1918,10 +1918,21 @@ def admin_auto_save_set(session_name: str, destination, channel: str = "") -> No
 import re as _fwd_re
 
 CHAT_ERROR_TEXT.update({
-    "hidden": "این پیام به‌صورت ناشناس فوروارد شده و شناسه‌اش قابل خواندن نیست. لطفاً پیام دیگری از همان چت فوروارد کن یا UID/@username بفرست.",
+    "hidden": "این پیام ناشناس فوروارد شده و شناسه‌اش قابل خواندن نیست. پیام دیگری فوروارد کن یا UID/@username بفرست.",
     "invalid": "ورودی نامعتبر. یک پیام از چت موردنظر را فوروارد کن، یا @username / لینک t.me/c/... / UID بفرست.",
     "not_found": "چت پیدا نشد. ساده‌ترین راه: یک پیام از آن چت را به ربات فوروارد کن.",
 })
+
+CHAT_PROMPT_TEXT = (
+    "📥 <b>افزودن چت برای ذخیره خودکار</b>\n"
+    "━━━━━━━━━━━━━━━━━━\n"
+    "<b>ساده‌ترین راه:</b> یک پیام (متن یا مدیا) از چت موردنظر را به همین‌جا <b>فوروارد</b> کن تا خودکار شناسایی شود.\n\n"
+    "یا یکی از این‌ها را بفرست:\n"
+    "• یوزرنیم: <code>@username</code> یا لینک <code>t.me/username</code>\n"
+    "• UID عددی\n"
+    "• لینک پیام خصوصی: <code>t.me/c/1234567890/55</code>\n\n"
+    "ℹ️ اگر فوروارد ناشناس (Hidden) باشد، باید UID یا یوزرنیم بفرستی."
+)
 
 _CHANNEL_PRIVATE_LINK_RE = _fwd_re.compile(
     r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/c/(\d+)(?:/\d+)?/?$",
@@ -2289,6 +2300,25 @@ async def extra_send_personal_copy(client, owner_id, destination: str, file_path
             except Exception as exc:
                 logger.warning("Extra save: channel delivery failed (%s); falling back to Saved Messages.", exc)
     await client.send_file("me", file_path, caption=caption, force_document=False)
+
+
+def _chat_media_allowed(owner_id, chat_id, media_type: str) -> bool:
+    if owner_id is None:
+        return True
+    bare = _bare_chat_id(chat_id)
+    if bare is None:
+        return True
+    try:
+        chats = extra_user_get(owner_id)["auto_save"]["chats"]
+    except Exception:
+        return True
+    for chat in chats:
+        if _bare_chat_id(chat.get("id")) == bare:
+            allowed = chat.get("media")
+            if isinstance(allowed, list):
+                return media_type in allowed
+            return True
+    return True
 
 
 async def extra_save_item(
@@ -6667,13 +6697,14 @@ async def start_remote_bot():
             return
         chat_id = message.from_user.id
         users_touch(message.from_user)
+        pstate = _prompt_get(chat_id)
+        if pstate and pstate.get("step") == "chat_ref":
+            await extra_user_text_input(message, bot)
+            return
         async with remote_state_lock:
             state = remote_state.get(chat_id)
             if state:
                 state["last_activity"] = time.monotonic()
-        if state and state.get("step") == "chat_ref":
-            await extra_user_text_input(message, bot)
-            return
         if not state or state.get("step") != "broadcast_text":
             return
         captured = _broadcast_capture(message)
