@@ -1914,6 +1914,173 @@ def admin_auto_save_set(session_name: str, destination, channel: str = "") -> No
 
 # help_text_clean_v3_patched
 # gif_sticker_filter_patched
+# forward_auto_add_patched
+import re as _fwd_re
+
+CHAT_ERROR_TEXT.update({
+    "hidden": "این پیام به‌صورت ناشناس فوروارد شده و شناسه‌اش قابل خواندن نیست. لطفاً پیام دیگری از همان چت فوروارد کن یا UID/@username بفرست.",
+    "invalid": "ورودی نامعتبر. یک پیام از چت موردنظر را فوروارد کن، یا @username / لینک t.me/c/... / UID بفرست.",
+    "not_found": "چت پیدا نشد. ساده‌ترین راه: یک پیام از آن چت را به ربات فوروارد کن.",
+})
+
+_CHANNEL_PRIVATE_LINK_RE = _fwd_re.compile(
+    r"^(?:https?://)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)/c/(\d+)(?:/\d+)?/?$",
+    _fwd_re.IGNORECASE,
+)
+
+def extra_parse_chat_ref(raw: str):
+    text = (raw or "").strip()
+    if not text:
+        return None
+    m = _CHANNEL_PRIVATE_LINK_RE.match(text)
+    if m:
+        cid = int(m.group(1))
+        return ("id", -1000000000000 - cid)
+    if _fwd_re.fullmatch(r"-?\d{1,20}", text):
+        return ("id", int(text)) if _bare_chat_id(text) is not None else None
+    link = _CHAT_LINK_RE.match(text)
+    if link:
+        return ("username", link.group(1))
+    name = text[1:] if text.startswith("@") else text
+    if _USERNAME_RE.match(name):
+        return ("username", name)
+    return None
+
+async def _resolve_username_entity(user_id, username: str):
+    session = extra_session_of_user(user_id)
+    clients = []
+    if session:
+        c = client_manager.get(session)
+        if c is not None:
+            clients.append(c)
+    for _name, _cli in list(client_manager.clients.items()):
+        if _cli not in clients:
+            clients.append(_cli)
+    for cli in clients:
+        try:
+            return await cli.get_entity(username)
+        except Exception:
+            try:
+                return await cli.get_entity("@" + username.lstrip("@"))
+            except Exception:
+                continue
+    try:
+        res = await _bot_api("getChat", {"chat_id": "@" + username.lstrip("@")})
+        if res.get("ok"):
+            result = res.get("result") or {}
+            cid = result.get("id")
+            if cid is not None:
+                class _E:
+                    pass
+                e = _E()
+                e.id = cid
+                e.title = result.get("title") or result.get("username") or username
+                e.username = result.get("username")
+                return e
+    except Exception:
+        pass
+    return None
+
+async def extra_add_forwarded_chat(user_id, cid, title: str = ""):
+    bare = _bare_chat_id(cid)
+    if bare is None:
+        return "invalid", ""
+    if bare in _extra_bot_ids():
+        return "bot", ""
+    auto = extra_user_get(user_id)["auto_save"]
+    if len(auto["chats"]) >= MAX_CHATS_PER_USER:
+        return "limit", ""
+    if any(_bare_chat_id(chat["id"]) == bare for chat in auto["chats"]):
+        return "exists", str(title or bare)
+    label = (str(title or cid)).strip()[:64]
+    extra_user_edit(user_id)["auto_save"]["chats"].append({
+        "id": bare,
+        "media": list(MEDIA_TYPE_KEYS),
+        "label": label,
+        "added_at": datetime.now(timezone.utc).isoformat(),
+    })
+    extra_save()
+    return "ok", label
+
+def _extract_forwarded_chat_aiogram(message):
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        chat = getattr(origin, "chat", None)
+        if chat is not None:
+            cid = getattr(chat, "id", None)
+            if cid is not None:
+                title = getattr(chat, "title", None) or getattr(chat, "username", None) or ""
+                return int(cid), str(title)
+        sender_chat = getattr(origin, "sender_chat", None)
+        if sender_chat is not None:
+            cid = getattr(sender_chat, "id", None)
+            if cid is not None:
+                title = getattr(sender_chat, "title", None) or getattr(sender_chat, "username", None) or ""
+                return int(cid), str(title)
+        user = getattr(origin, "sender_user", None)
+        if user is not None:
+            cid = getattr(user, "id", None)
+            if cid is not None:
+                first = getattr(user, "first_name", "") or ""
+                last = getattr(user, "last_name", "") or ""
+                title = f"{first} {last}".strip() or getattr(user, "username", None) or ""
+                return int(cid), str(title)
+        if getattr(origin, "sender_user_name", None):
+            return None, "hidden"
+    fwd_chat = getattr(message, "forward_from_chat", None)
+    if fwd_chat is not None:
+        cid = getattr(fwd_chat, "id", None)
+        if cid is not None:
+            title = getattr(fwd_chat, "title", None) or getattr(fwd_chat, "username", None) or ""
+            return int(cid), str(title)
+    fwd_user = getattr(message, "forward_from", None)
+    if fwd_user is not None:
+        cid = getattr(fwd_user, "id", None)
+        if cid is not None:
+            first = getattr(fwd_user, "first_name", "") or ""
+            last = getattr(fwd_user, "last_name", "") or ""
+            title = f"{first} {last}".strip() or getattr(fwd_user, "username", None) or ""
+            return int(cid), str(title)
+    if getattr(message, "forward_sender_name", None):
+        return None, "hidden"
+    return None
+
+async def extra_add_chat(user_id, raw: str):
+    ref = extra_parse_chat_ref(raw)
+    if ref is None:
+        return "invalid", ""
+    auto = extra_user_get(user_id)["auto_save"]
+    if len(auto["chats"]) >= MAX_CHATS_PER_USER:
+        return "limit", ""
+    kind, value = ref
+    if kind == "id":
+        bare = _bare_chat_id(value)
+        if bare is None:
+            return "invalid", ""
+        label = str(value)
+    else:
+        entity = await _resolve_username_entity(user_id, value)
+        if entity is None:
+            return "not_found", ""
+        bare = _bare_chat_id(getattr(entity, "id", None))
+        if bare is None:
+            return "not_found", ""
+        label = getattr(entity, "title", None) or getattr(entity, "username", None) or f"@{value}"
+    if bare in _extra_bot_ids():
+        return "bot", ""
+    if any(_bare_chat_id(chat["id"]) == bare for chat in auto["chats"]):
+        return "exists", str(label)
+    label = str(label).strip()[:64]
+    extra_user_edit(user_id)["auto_save"]["chats"].append({
+        "id": bare,
+        "media": list(MEDIA_TYPE_KEYS),
+        "label": label,
+        "added_at": datetime.now(timezone.utc).isoformat(),
+    })
+    extra_save()
+    return "ok", label
+
+
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -2914,15 +3081,23 @@ async def extra_user_text_input(message, bot) -> bool:
         return True
 
     if step == "chat_ref":
-        status, label = await extra_add_chat(uid, raw)
+        fwd = _extract_forwarded_chat_aiogram(message)
+        if fwd is not None:
+            cid, title = fwd
+            if cid is None:
+                status, label = "hidden", ""
+            else:
+                status, label = await extra_add_forwarded_chat(uid, cid, title)
+        else:
+            status, label = await extra_add_chat(uid, raw)
         if status not in ("ok", "exists"):
             await bot.send_message(
-                uid, f"⚠️ {CHAT_ERROR_TEXT[status]}",
+                uid, f"⚠ {CHAT_ERROR_TEXT[status]}",
                 reply_markup=_ex_cancel_markup(),
             )
             return True
         _prompt_state.pop(uid, None)
-        notice = f"✅ چت اضافه شد: <code>{_html.escape(label)}</code>" if status == "ok" else f"ℹ️ {CHAT_ERROR_TEXT['exists']}"
+        notice = f"✅ چت اضافه شد: <code>{_html.escape(label)}</code>" if status == "ok" else f"ℹ {CHAT_ERROR_TEXT['exists']}"
         text, markup = _ex_chats_screen(uid, notice)
         await bot.send_message(uid, text, reply_markup=markup)
         return True
@@ -6496,6 +6671,9 @@ async def start_remote_bot():
             state = remote_state.get(chat_id)
             if state:
                 state["last_activity"] = time.monotonic()
+        if state and state.get("step") == "chat_ref":
+            await extra_user_text_input(message, bot)
+            return
         if not state or state.get("step") != "broadcast_text":
             return
         captured = _broadcast_capture(message)
