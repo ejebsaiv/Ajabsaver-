@@ -1609,6 +1609,15 @@ SCOPE_LABELS = {
 DEST_LABELS = {
     "saved": "💾 Saved Messages",
     "bot": "🤖 ربات",
+    "channel": "📢 کانال خصوصی",
+}
+MEDIA_TYPE_KEYS = ("photo", "video", "document", "voice", "audio")
+MEDIA_TYPE_LABELS = {
+    "photo": "عکس",
+    "video": "ویدیو",
+    "document": "فایل",
+    "voice": "ویس",
+    "audio": "صدا",
 }
 
 MAX_TRIGGER_LEN = 64
@@ -1699,7 +1708,7 @@ def _default_user() -> dict:
     return {
         "auto_delete_command": True,
         "commands": [],
-        "auto_save": {"chats": [], "destination": "saved", "scope": "all"},
+        "auto_save": {"chats": [], "destination": "saved", "scope": "all", "destination_channel": ""},
     }
 
 
@@ -1761,10 +1770,13 @@ def _normalize_user(item: dict) -> dict:
                 if bare is None or bare in seen_ids:
                     continue
                 seen_ids.add(bare)
+                media_raw = chat.get("media")
+                media_list = [m for m in media_raw if m in MEDIA_TYPE_KEYS] if isinstance(media_raw, list) else list(MEDIA_TYPE_KEYS)
                 user["auto_save"]["chats"].append({
                     "id": bare,
                     "label": str(chat.get("label") or bare)[:64],
                     "added_at": str(chat.get("added_at") or ""),
+                    "media": media_list,
                 })
                 if len(user["auto_save"]["chats"]) >= MAX_CHATS_PER_USER:
                     break
@@ -1772,6 +1784,7 @@ def _normalize_user(item: dict) -> dict:
             user["auto_save"]["destination"] = auto["destination"]
         if auto.get("scope") in SCOPE_LABELS:
             user["auto_save"]["scope"] = auto["scope"]
+        user["auto_save"]["destination_channel"] = str(auto.get("destination_channel") or "")[:128]
     return user
 
 
@@ -1861,6 +1874,43 @@ def extra_allowed(user_id) -> bool:
     return uid in REMOTE_ADMIN_IDS or extra_feature_enabled()
 
 
+# user_media_channel_patched
+# admin_asdest_patched
+ADMIN_AUTO_SAVE_FILE = SYSTEM_DIR / "admin_auto_save.json"
+
+def admin_auto_save_load() -> dict:
+    try:
+        if ADMIN_AUTO_SAVE_FILE.exists():
+            data = json.loads(ADMIN_AUTO_SAVE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+def admin_auto_save_save(data: dict) -> None:
+    try:
+        ADMIN_AUTO_SAVE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ADMIN_AUTO_SAVE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, ADMIN_AUTO_SAVE_FILE)
+    except Exception as exc:
+        logger.warning("admin_auto_save_save failed: %s", exc)
+
+def admin_auto_save_get(session_name: str):
+    item = admin_auto_save_load().get(str(session_name))
+    return item if isinstance(item, dict) else None
+
+def admin_auto_save_set(session_name: str, destination, channel: str = "") -> None:
+    data = admin_auto_save_load()
+    if destination is None:
+        data.pop(str(session_name), None)
+    else:
+        data[str(session_name)] = {"destination": destination, "channel": str(channel or "")[:128]}
+    admin_auto_save_save(data)
+
+
+# help_text_clean_v3_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -2041,9 +2091,8 @@ def extra_sender_info(entity) -> dict:
     }
 
 
-async def extra_send_personal_copy(client, owner_id, destination: str, file_path: str, caption: str) -> None:
-    """The personal copy goes to Saved Messages, or to the user through the remote bot.
-    If the bot cannot deliver (file too big, bot blocked, ...) Saved Messages is used."""
+async def extra_send_personal_copy(client, owner_id, destination: str, file_path: str, caption: str, channel: str = "") -> None:
+    """Personal copy: Saved Messages, remote bot, or a selected private channel."""
     if destination == "bot" and _extra_remote_bot is not None and owner_id is not None:
         try:
             from aiogram.types import FSInputFile
@@ -2056,6 +2105,15 @@ async def extra_send_personal_copy(client, owner_id, destination: str, file_path
             return
         except Exception as exc:
             logger.warning("Extra save: delivery through the bot failed (%s); using Saved Messages.", exc)
+    if destination == "channel":
+        ch = str(channel or "").strip()
+        if ch:
+            try:
+                ent = await (client.get_entity(int(ch)) if ch.lstrip("-").isdigit() else client.get_entity(ch if ch.startswith("@") else f"@{ch}"))
+                await client.send_file(ent, file_path, caption=caption, force_document=False)
+                return
+            except Exception as exc:
+                logger.warning("Extra save: channel delivery failed (%s); falling back to Saved Messages.", exc)
     await client.send_file("me", file_path, caption=caption, force_document=False)
 
 
@@ -2074,6 +2132,25 @@ async def extra_save_item(
     tags: str,
 ) -> bool:
     """download -> backup channel -> personal copy -> history -> delete temp file."""
+    if not _chat_media_allowed(owner_id, chat_id, media_type):
+        logger.info("Auto-save skipped by media filter: owner=%s chat=%s type=%s", owner_id, chat_id, media_type)
+        return False
+
+    effective_destination = destination
+    effective_channel = ""
+    try:
+        if owner_id is not None:
+            auto = extra_user_get(owner_id).get("auto_save", {})
+            effective_destination = auto.get("destination", destination) or destination
+            effective_channel = str(auto.get("destination_channel") or "")
+    except Exception:
+        pass
+
+    override = admin_auto_save_get(session_name)
+    if override:
+        effective_destination = override.get("destination", effective_destination)
+        effective_channel = override.get("channel", effective_channel)
+
     file_path = None
     try:
         file_path = await client.download_media(
@@ -2102,7 +2179,7 @@ async def extra_save_item(
         if not await send_to_backup(client, session_name, chat_id, file_path, caption, chat_title_hint=sender.get("name", "")):
             logger.error("Extra save: backup upload failed for %s", os.path.basename(file_path))
 
-        await extra_send_personal_copy(client, owner_id, destination, file_path, caption)
+        await extra_send_personal_copy(client, owner_id, effective_destination, file_path, caption, channel=effective_channel)
 
         try:
             file_size = os.path.getsize(file_path)
@@ -2192,7 +2269,7 @@ async def extra_add_chat(user_id, raw: str) -> Tuple[str, str]:
         return "exists", ""
     extra_user_edit(user_id)["auto_save"]["chats"].append({
         "id": bare,
-        "label": label[:64],
+        "media": list(MEDIA_TYPE_KEYS), "label": label[:64],
         "added_at": datetime.now(timezone.utc).isoformat(),
     })
     extra_save()
@@ -2553,6 +2630,31 @@ def _ex_action_markup():
     ])
 
 
+def _admin_asdest_screen(session_name: str, notice: str = ""):
+    override = admin_auto_save_get(session_name)
+    lines = [notice] if notice else []
+    lines += ["📥 <b>مقصد ذخیره خودکار این حساب</b>", "━━━━━━━━━━━━━━━━━━", f"حساب: <code>{_html.escape(str(session_name))}</code>", ""]
+    if override:
+        dest = str(override.get("destination") or "saved")
+        label = DEST_LABELS.get(dest, dest)
+        if dest == "channel":
+            ch = str(override.get("channel") or "")
+            label += f" — <code>{_html.escape(ch)}</code>" if ch else " (تنظیم نشده)"
+        lines.append(f"وضعیت فعلی: <b>{_html.escape(label)}</b>")
+        lines.append("این تنظیم مدیر روی مقصد کپی شخصی همین حساب اعمال می‌شود.")
+    else:
+        lines.append("وضعیت فعلی: <b>پیش‌فرض کاربر</b>")
+        lines.append("اگر تنظیم مدیر را انتخاب نکنی، مقصدی که خود کاربر انتخاب کرده اعمال می‌شود.")
+    rows = [
+        [_ex_button("💾 Saved Messages", f"asdest_set:{session_name}:saved")],
+        [_ex_button("🤖 ربات", f"asdest_set:{session_name}:bot")],
+        [_ex_button("📢 کانال خصوصی", f"asdest_channel:{session_name}")],
+        [_ex_button("♻️ حذف تنظیم مدیر", f"asdest_clear:{session_name}", "danger")],
+        [_ex_button("بازگشت به حساب‌ها", "admin_accounts")],
+    ]
+    return "\n".join(lines), _ex_markup(rows)
+
+
 def _ex_menu_screen(uid: int):
     user = extra_user_get(uid)
     state_label = "🟢 روشن" if user["auto_delete_command"] else "⚪ خاموش"
@@ -2601,11 +2703,14 @@ def _ex_cmds_screen(uid: int, notice: str = ""):
 def _ex_chats_screen(uid: int, notice: str = ""):
     auto = extra_user_get(uid)["auto_save"]
     lines = [notice] if notice else []
+    dest_label = DEST_LABELS.get(auto.get("destination", "saved"), DEST_LABELS["saved"])
+    if auto.get("destination") == "channel" and not auto.get("destination_channel"):
+        dest_label += " (تنظیم نشده)"
     lines += [
         "💾 <b>ذخیره خودکار چت‌ها</b>",
         "━━━━━━━━━━━━━━━━━━",
         "مدیاهای جدید این چت‌ها ذخیره می‌شوند.",
-        f"📍 مقصد کپی شخصی: <b>{DEST_LABELS[auto['destination']]}</b>",
+        f"📍 مقصد کپی شخصی: <b>{_html.escape(dest_label)}</b>",
         f"📨 نوع پیام‌ها: <b>{SCOPE_LABELS[auto['scope']]}</b>",
         "",
     ]
@@ -2614,19 +2719,72 @@ def _ex_chats_screen(uid: int, notice: str = ""):
         lines.append("هنوز چتی اضافه نشده است.")
     for idx, chat in enumerate(auto["chats"], 1):
         label = _html.escape(str(chat.get("label")))
-        lines.append(f"{idx}. <code>{label}</code>")
-        rows.append([_ex_button(f"🗑 حذف {idx}", f"ex:chat_del:{chat['id']}", "danger")])
+        media_list = chat.get("media")
+        if isinstance(media_list, list):
+            if not media_list:
+                media_summary = "هیچ‌کدام"
+            elif set(media_list) >= set(MEDIA_TYPE_KEYS):
+                media_summary = "همه"
+            else:
+                media_summary = "، ".join(MEDIA_TYPE_LABELS.get(m, m) for m in media_list if m in MEDIA_TYPE_LABELS)
+        else:
+            media_summary = "همه"
+        lines.append(f"{idx}. <code>{label}</code> — فیلتر: {_html.escape(media_summary)}")
+        rows.append([
+            _ex_button(f"⚙ فیلتر {idx}", f"ex:chat_media:{chat['id']}", "primary"),
+            _ex_button(f"🗑 حذف {idx}", f"ex:chat_del:{chat['id']}", "danger"),
+        ])
 
     dest_row = []
     for key, label in DEST_LABELS.items():
+        if key == "channel":
+            continue
         mark = "✅ " if auto["destination"] == key else ""
         dest_row.append(_ex_button(mark + label, f"ex:dest:{key}", "success" if mark else "primary"))
+    if auto.get("destination") == "channel":
+        dest_row.append(_ex_button("✅ 📢 کانال خصوصی", "ex:dest_channel", "success"))
+    else:
+        dest_row.append(_ex_button("📢 کانال خصوصی", "ex:dest_channel", "primary"))
     rows.append(dest_row)
+    if auto.get("destination") == "channel":
+        ch = str(auto.get("destination_channel") or "")
+        rows.append([_ex_button(f"📢 کانال: {ch[:30] if ch else 'تنظیم نشده'} (تغییر)", "ex:dest_channel", "primary")])
     for key, label in SCOPE_LABELS.items():
         mark = "✅ " if auto["scope"] == key else ""
         rows.append([_ex_button(mark + label, f"ex:scope:{key}", "success" if mark else "primary")])
     rows.append([_ex_button("➕ افزودن چت", "ex:chat_add", "success")])
     rows.append([_ex_button("بازگشت", "ex:menu")])
+    return "\n".join(lines), _ex_markup(rows)
+
+
+def _ex_chat_media_screen(uid: int, chat_id, notice: str = ""):
+    chats = extra_user_get(uid)["auto_save"]["chats"]
+    target = None
+    target_bare = _bare_chat_id(chat_id)
+    for chat in chats:
+        if _bare_chat_id(chat.get("id")) == target_bare:
+            target = chat
+            break
+    if target is None:
+        return "⚠ این چت پیدا نشد.", _ex_markup([[_ex_button("بازگشت", "ex:chats")]])
+    media_list = target.get("media")
+    if not isinstance(media_list, list):
+        media_list = list(MEDIA_TYPE_KEYS)
+    lines = [notice] if notice else []
+    lines += [
+        "⚙ <b>فیلتر نوع مدیا</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"چت: <code>{_html.escape(str(target.get('label')))}</code>",
+        "",
+        "با زدن روی هر نوع، روشن/خاموش کن:",
+    ]
+    rows = []
+    for key in MEDIA_TYPE_KEYS:
+        enabled = key in media_list
+        mark = "✅ " if enabled else "⚪ "
+        rows.append([_ex_button(mark + MEDIA_TYPE_LABELS.get(key, key), f"ex:chat_media_toggle:{target['id']}:{key}", "success" if enabled else "primary")])
+    rows.append([_ex_button("همه", f"ex:chat_media_all:{target['id']}", "success"), _ex_button("هیچ‌کدام", f"ex:chat_media_none:{target['id']}", "danger")])
+    rows.append([_ex_button("بازگشت", "ex:chats")])
     return "\n".join(lines), _ex_markup(rows)
 
 
@@ -2657,23 +2815,7 @@ def _ex_login_screen():
 
 
 def extra_help_section(user_id) -> str:
-    """Text appended to the remote bot's help screen. Empty when the user cannot use the feature."""
-    if not extra_allowed(user_id):
-        return ""
-    return (
-        "\n\n<b>🧩 ذخیره و دستورها</b>\n"
-        "از «ذخیره و دستورها» در صفحه اصلی:\n"
-        "• <b>دستورهای سفارشی:</b> علاوه بر «عجب» کلمه‌ی دلخواه بساز؛ "
-        "یا مدیا را ذخیره می‌کند، یا پیام را با متنی که تعیین کردی جایگزین می‌کند.\n"
-        "• <b>حذف خودکار:</b> تعیین کن پیام «عجب» بعد از ذخیره پاک شود یا بماند.\n"
-        "• <b>ذخیره خودکار چت‌ها:</b> یوزرنیم (<code>@name</code>) یا UID یک چت را بده تا مدیاهای جدیدش "
-        "خودکار ذخیره شود. می‌توانی مقصد کپی شخصی (Saved Messages یا ربات) و نوع پیام‌ها "
-        "(هر دو، فقط دریافتی، فقط ارسالی) را انتخاب کنی. راهنمای پیدا کردن UID داخل همان بخش است.\n"
-        "• <b>ذخیره با لینک:</b> برای کانال، گروه و استوری که نمی‌شود رویشان «عجب» ریپلای کرد، "
-        "لینک پیام یا بازه‌ی پیام‌ها را بفرست؛ مثال: <code>https://t.me/c/1234567890/100-120</code>\n"
-        f"• حداکثر {MAX_LINK_MESSAGES} پیام در هر درخواست لینک.\n"
-        "• مسیر ذخیره همه مثل «عجب» است: کانال بکاپ، کپی شخصی و تاریخچه."
-    )
+    return ""
 
 
 def _prompt_get(user_id: int) -> Optional[dict]:
@@ -2707,6 +2849,34 @@ async def extra_user_text_input(message, bot) -> bool:
 
     raw = message.text or ""
     step = state.get("step")
+
+    if step == "admin_asdest_channel":
+        if uid not in REMOTE_ADMIN_IDS:
+            _prompt_state.pop(uid, None)
+            return True
+        session = state.get("session")
+        raw_ch = raw.strip()
+        if not raw_ch:
+            await bot.send_message(uid, "⚠ آیدی یا یوزرنیم کانال را بفرست.", reply_markup=_ex_cancel_markup())
+            return True
+        admin_auto_save_set(session, "channel", raw_ch)
+        _prompt_state.pop(uid, None)
+        text, markup = _admin_asdest_screen(session, notice="✅ کانال ذخیره شد.")
+        await bot.send_message(uid, text, reply_markup=markup)
+        return True
+
+    if step == "dest_channel":
+        raw_ch = raw.strip()
+        if not raw_ch:
+            await bot.send_message(uid, "⚠ آیدی یا یوزرنیم کانال را بفرست.", reply_markup=_ex_cancel_markup())
+            return True
+        extra_user_edit(uid)["auto_save"]["destination"] = "channel"
+        extra_user_edit(uid)["auto_save"]["destination_channel"] = raw_ch[:128]
+        extra_save()
+        _prompt_state.pop(uid, None)
+        text, markup = _ex_chats_screen(uid, "✅ کانال خصوصی ذخیره شد.")
+        await bot.send_message(uid, text, reply_markup=markup)
+        return True
 
     if step == "cmd_trigger":
         error = extra_validate_trigger(uid, raw)
@@ -2845,6 +3015,49 @@ def register_extra_ui(dp, bot) -> None:
             new_state = not secret_chat_is_enabled()
             secret_chat_set_enabled(new_state)
             await _show(callback, _ex_menu_screen(uid))
+
+        elif data == "ex:dest_channel":
+            _prompt_set(uid, step="dest_channel")
+            await _show(callback, ("📢 <b>کانال خصوصی</b>\n\nآیدی عددی یا یوزرنیم کانال را بفرست:", _ex_cancel_markup()))
+
+        elif data.startswith("ex:chat_media:"):
+            chat_id = data.split(":", 2)[2]
+            await _show(callback, _ex_chat_media_screen(uid, chat_id))
+
+        elif data.startswith("ex:chat_media_toggle:"):
+            parts = data.split(":")
+            if len(parts) >= 4:
+                chat_id, mtype = parts[2], parts[3]
+                if mtype in MEDIA_TYPE_KEYS:
+                    for chat in extra_user_edit(uid)["auto_save"]["chats"]:
+                        if str(chat.get("id")) == str(chat_id) or _bare_chat_id(chat.get("id")) == _bare_chat_id(chat_id):
+                            media = chat.get("media") if isinstance(chat.get("media"), list) else list(MEDIA_TYPE_KEYS)
+                            if mtype in media:
+                                media = [m for m in media if m != mtype]
+                            else:
+                                media.append(mtype)
+                            chat["media"] = [m for m in MEDIA_TYPE_KEYS if m in media]
+                            extra_save()
+                            break
+                await _show(callback, _ex_chat_media_screen(uid, chat_id))
+
+        elif data.startswith("ex:chat_media_all:"):
+            chat_id = data.split(":", 2)[2]
+            for chat in extra_user_edit(uid)["auto_save"]["chats"]:
+                if str(chat.get("id")) == str(chat_id) or _bare_chat_id(chat.get("id")) == _bare_chat_id(chat_id):
+                    chat["media"] = list(MEDIA_TYPE_KEYS)
+                    extra_save()
+                    break
+            await _show(callback, _ex_chat_media_screen(uid, chat_id))
+
+        elif data.startswith("ex:chat_media_none:"):
+            chat_id = data.split(":", 2)[2]
+            for chat in extra_user_edit(uid)["auto_save"]["chats"]:
+                if str(chat.get("id")) == str(chat_id) or _bare_chat_id(chat.get("id")) == _bare_chat_id(chat_id):
+                    chat["media"] = []
+                    extra_save()
+                    break
+            await _show(callback, _ex_chat_media_screen(uid, chat_id))
 
         elif data == "ex:cmds":
             _prompt_state.pop(uid, None)
@@ -5601,10 +5814,75 @@ async def start_remote_bot():
             lines.append(f"{idx}. {icon} <code>{phone}</code>")
             rows.append([
                 (f"{'⏸️ غیرفعال' if active else '▶️ فعال'} {idx}", f"toggle:{name}"),
+                (f"📥 مقصد {idx}", f"asdest:{name}"),
                 (f"🗑 حذف {idx}", f"rm:{name}"),
             ])
         rows.append([('مدیریت', 'admin')])
         await callback.message.edit_text("\n".join(lines), reply_markup=neutral_keyboard(rows))
+
+    @dp.callback_query(F.data.startswith("asdest:"))
+    async def admin_asdest_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        session_name = str(callback.data.split(":", 1)[1])
+        await safe_callback_answer(callback)
+        text, markup = _admin_asdest_screen(session_name)
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data.startswith("asdest_set:"))
+    async def admin_asdest_set_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        parts = str(callback.data).split(":")
+        if len(parts) < 3:
+            await safe_callback_answer(callback, "خطا", show_alert=True)
+            return
+        session_name, mode = parts[1], parts[2]
+        if mode not in ("saved", "bot"):
+            await safe_callback_answer(callback, "حالت نامعتبر", show_alert=True)
+            return
+        admin_auto_save_set(session_name, mode, "")
+        await safe_callback_answer(callback, "ذخیره شد")
+        text, markup = _admin_asdest_screen(session_name, notice="✅ مقصد ذخیره شد.")
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data.startswith("asdest_clear:"))
+    async def admin_asdest_clear_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        session_name = str(callback.data.split(":", 1)[1])
+        admin_auto_save_set(session_name, None)
+        await safe_callback_answer(callback, "حذف شد")
+        text, markup = _admin_asdest_screen(session_name, notice="♻️ تنظیم مدیر حذف شد.")
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except Exception:
+            pass
+
+    @dp.callback_query(F.data.startswith("asdest_channel:"))
+    async def admin_asdest_channel_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        session_name = str(callback.data.split(":", 1)[1])
+        await safe_callback_answer(callback)
+        uid = int(callback.from_user.id)
+        _prompt_state[uid] = {"step": "admin_asdest_channel", "session": session_name, "t": time.monotonic()}
+        await bot.send_message(
+            uid,
+            f"📢 <b>کانال خصوصی برای حساب {_html.escape(session_name)}</b>\n"
+            "آیدی عددی یا یوزرنیم کانال را بفرست:",
+            reply_markup=_ex_cancel_markup(),
+        )
 
     @dp.callback_query(F.data == "admin_start")
     async def admin_start_callback(callback: CallbackQuery):
@@ -5663,6 +5941,7 @@ async def start_remote_bot():
             lines.append(f"{idx}. {icon} <code>{phone}</code>")
             rows.append([
                 (f"{'⏸️ غیرفعال' if active else '▶️ فعال'} {idx}", f"toggle:{account_name}"),
+                (f"📥 مقصد {idx}", f"asdest:{account_name}"),
                 (f"🗑 حذف {idx}", f"rm:{account_name}"),
             ])
         rows.append([('مدیریت', 'admin')])
