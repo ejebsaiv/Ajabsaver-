@@ -1908,7 +1908,22 @@ def admin_auto_save_set(session_name: str, destination, channel: str = "") -> No
     if destination is None:
         data.pop(str(session_name), None)
     else:
-        data[str(session_name)] = {"destination": destination, "channel": str(channel or "")[:128]}
+        existing = data.get(str(session_name))
+        if not isinstance(existing, dict):
+            existing = {}
+        existing["destination"] = destination
+        existing["channel"] = str(channel or "")[:128]
+        existing.setdefault("apply", True)
+        data[str(session_name)] = existing
+    admin_auto_save_save(data)
+
+def admin_auto_save_set_apply(session_name: str, apply: bool) -> None:
+    data = admin_auto_save_load()
+    item = data.get(str(session_name))
+    if not isinstance(item, dict):
+        item = {"destination": "saved", "channel": ""}
+    item["apply"] = bool(apply)
+    data[str(session_name)] = item
     admin_auto_save_save(data)
 
 
@@ -2351,7 +2366,7 @@ async def extra_save_item(
         pass
 
     override = admin_auto_save_get(session_name)
-    if override:
+    if override and override.get("apply", True):
         effective_destination = override.get("destination", effective_destination)
         effective_channel = override.get("channel", effective_channel)
 
@@ -2844,15 +2859,25 @@ def _admin_asdest_screen(session_name: str, notice: str = ""):
         if dest == "channel":
             ch = str(override.get("channel") or "")
             label += f" — <code>{_html.escape(ch)}</code>" if ch else " (تنظیم نشده)"
-        lines.append(f"وضعیت فعلی: <b>{_html.escape(label)}</b>")
-        lines.append("این تنظیم مدیر روی مقصد کپی شخصی همین حساب اعمال می‌شود.")
+        apply_flag = bool(override.get("apply", True))
+        apply_label = "🟢 اعمال شود (مقصد مدیر)" if apply_flag else "🔴 اعمال نشود (مقصد کاربر)"
+        lines.append(f"مقصد مدیر: <b>{_html.escape(label)}</b>")
+        lines.append(f"وضعیت اعمال: <b>{apply_label}</b>")
+        lines.append("")
+        if apply_flag:
+            lines.append("اکنون مقصدی که مدیر انتخاب کرده روی این حساب اعمال می‌شود.")
+        else:
+            lines.append("تنظیم مدیر ذخیره شده ولی اعمال نمی‌شود؛ مقصدی که خود کاربر انتخاب کرده اعمال می‌شود.")
     else:
         lines.append("وضعیت فعلی: <b>پیش‌فرض کاربر</b>")
         lines.append("اگر تنظیم مدیر را انتخاب نکنی، مقصدی که خود کاربر انتخاب کرده اعمال می‌شود.")
+    apply_flag = bool(override.get("apply", True)) if override else True
+    toggle_label = "🔴 غیرفعال کردن اعمال مقصد مدیر" if apply_flag else "🟢 فعال کردن اعمال مقصد مدیر"
     rows = [
         [_ex_button("💾 Saved Messages", f"asdest_set:{session_name}:saved")],
         [_ex_button("🤖 ربات", f"asdest_set:{session_name}:bot")],
         [_ex_button("📢 کانال خصوصی", f"asdest_channel:{session_name}")],
+        [_ex_button(toggle_label, f"asdest_apply_toggle:{session_name}", "danger" if apply_flag else "success")],
         [_ex_button("♻️ حذف تنظیم مدیر", f"asdest_clear:{session_name}", "danger")],
         [_ex_button("بازگشت به حساب‌ها", "admin_accounts")],
     ]
@@ -6095,6 +6120,22 @@ async def start_remote_bot():
             "آیدی عددی یا یوزرنیم کانال را بفرست:",
             reply_markup=_ex_cancel_markup(),
         )
+
+    @dp.callback_query(F.data.startswith("asdest_apply_toggle:"))
+    async def admin_asdest_apply_toggle_callback(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        session_name = str(callback.data.split(":", 1)[1])
+        override = admin_auto_save_get(session_name)
+        current = bool(override.get("apply", True)) if override else True
+        admin_auto_save_set_apply(session_name, not current)
+        await safe_callback_answer(callback, "فعال شد" if not current else "غیرفعال شد")
+        text, markup = _admin_asdest_screen(session_name, notice="✅ وضعیت اعمال تغییر کرد.")
+        try:
+            await callback.message.edit_text(text, reply_markup=markup)
+        except Exception:
+            pass
 
     @dp.callback_query(F.data == "admin_start")
     async def admin_start_callback(callback: CallbackQuery):
