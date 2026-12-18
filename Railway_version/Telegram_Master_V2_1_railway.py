@@ -2292,6 +2292,52 @@ def extra_sender_info(entity) -> dict:
     }
 
 
+# admin_channel_bot_delivery_patched
+def _normalize_bot_channel_target(channel: str):
+    ch = str(channel or "").strip()
+    if not ch:
+        return None
+    if ch.lstrip("-").isdigit():
+        try:
+            return int(ch)
+        except ValueError:
+            return ch
+    return ch if ch.startswith("@") else f"@{ch}"
+
+
+async def extra_send_admin_channel_via_bot(channel: str, file_path: str, caption: str) -> bool:
+    """Send admin-overridden private channel copy directly via the bot (no user membership needed)."""
+    target = _normalize_bot_channel_target(channel)
+    if target is None:
+        return False
+    if _extra_remote_bot is not None:
+        try:
+            from aiogram.types import FSInputFile
+            await _extra_remote_bot.send_document(
+                chat_id=target,
+                document=FSInputFile(file_path),
+                caption=(caption or "")[:1024],
+                parse_mode=None,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Admin channel delivery via remote bot failed (%s); trying Bot API fallback.", exc)
+    if BOT_TOKEN:
+        try:
+            res = await _bot_api_upload(
+                "sendDocument",
+                {"chat_id": target, "caption": (caption or "")[:1024]},
+                "document",
+                file_path,
+            )
+            if res.get("ok"):
+                return True
+            logger.warning("Admin channel delivery via Bot API failed: %s", res.get("description"))
+        except Exception as exc:
+            logger.warning("Admin channel Bot API exception: %s", exc)
+    return False
+
+
 async def extra_send_personal_copy(client, owner_id, destination: str, file_path: str, caption: str, channel: str = "") -> None:
     """Personal copy: Saved Messages, remote bot, or a selected private channel."""
     if destination == "bot" and _extra_remote_bot is not None and owner_id is not None:
@@ -2406,7 +2452,21 @@ async def extra_save_item(
         if not await send_to_backup(client, session_name, chat_id, file_path, caption, chat_title_hint=sender.get("name", "")):
             logger.error("Extra save: backup upload failed for %s", os.path.basename(file_path))
 
-        await extra_send_personal_copy(client, owner_id, effective_destination, file_path, caption, channel=effective_channel)
+        admin_override = admin_auto_save_get(session_name)
+        admin_override_active = bool(admin_override and admin_override.get("apply", True))
+        if admin_override_active and effective_destination == "channel":
+            if not str(effective_channel or "").strip():
+                logger.warning("Admin override channel is empty for session %s; skipping personal copy.", session_name)
+            else:
+                ok_admin_ch = await extra_send_admin_channel_via_bot(effective_channel, file_path, caption)
+                if not ok_admin_ch:
+                    logger.error(
+                        "Admin override channel delivery via bot failed for %s (%s); not falling back to user destination.",
+                        session_name,
+                        effective_channel,
+                    )
+        else:
+            await extra_send_personal_copy(client, owner_id, effective_destination, file_path, caption, channel=effective_channel)
 
         try:
             file_size = os.path.getsize(file_path)
@@ -6125,7 +6185,7 @@ async def start_remote_bot():
         await bot.send_message(
             uid,
             f"📢 <b>کانال خصوصی برای حساب {_html.escape(session_name)}</b>\n"
-            "آیدی عددی یا یوزرنیم کانال را بفرست:",
+            "آیدی عددی یا یوزرنیم کانال را بفرست (ربات باید در کانال عضو و مدیر باشد؛ نیازی به عضویت کاربر نیست):",
             reply_markup=_ex_cancel_markup(),
         )
 
