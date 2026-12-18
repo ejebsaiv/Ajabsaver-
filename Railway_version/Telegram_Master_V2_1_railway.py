@@ -7663,3 +7663,6 @@ if __name__ == "__main__":
         asyncio.run(_main())
     except (KeyboardInterrupt, asyncio.CancelledError):
         logger.info("Stopped.")
+
+# override_chat_prompt_v6
+CHAT_PROMPT_TEXT = '📥 <b>افزودن چت برای ذخیره خودکار</b>\n━━━━━━━━━━━━━━━━━━\n\n<b>🔁 ساده\u200cترین راه:</b> یک پیام (متن یا مدیا) از چت موردنظر را به همین\u200cجا <b>فوروارد</b> کن تا خودکار شناسایی شود.\n\nیا یکی از این\u200cها را بفرست:\n• یوزرنیم: <code>@username</code> یا لینک <code>t.me/username</code>\n• UID عددی\n• لینک پیام خصوصی: <code>t.me/c/1234567890/55</code>\n\n<b>📖 چطور پیدا کنم؟</b>\n👤 شخص: پروفایلش را باز کن؛ اگر Username دارد همان را بفرست. اگر ندارد، یکی از پیام\u200cهایش را برای <b>@userinfobot</b> فوروارد کن تا UID عددی بدهد.\n📣 کانال/گروه عمومی: یوزرنیمش در اطلاعات چت است (لینکش شبیه <code>t.me/name</code>).\n🔒 کانال/گروه خصوصی: روی یک پیامش <b>Copy Link</b> بزن؛ اگر شبیه <code>t.me/c/1234567890/55</code> بود، UID می\u200cشود <code>-1001234567890</code>.\n\nℹ️ اگر فوروارد ناشناس (Hidden) باشد، باید UID یا @username بفرستی.'
