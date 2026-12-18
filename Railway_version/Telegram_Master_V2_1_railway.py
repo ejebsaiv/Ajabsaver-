@@ -1611,10 +1611,12 @@ DEST_LABELS = {
     "bot": "🤖 ربات",
     "channel": "📢 کانال خصوصی",
 }
-MEDIA_TYPE_KEYS = ("photo", "video", "document", "voice", "audio")
+MEDIA_TYPE_KEYS = ("photo", "video", "gif", "sticker", "document", "voice", "audio")
 MEDIA_TYPE_LABELS = {
     "photo": "عکس",
     "video": "ویدیو",
+    "gif": "گیف",
+    "sticker": "استیکر",
     "document": "فایل",
     "voice": "ویس",
     "audio": "صدا",
@@ -1911,6 +1913,7 @@ def admin_auto_save_set(session_name: str, destination, channel: str = "") -> No
 
 
 # help_text_clean_v3_patched
+# gif_sticker_filter_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -2068,6 +2071,10 @@ def register_extra_handlers(client, session_name: str, save_media_handler) -> No
 # ---------- shared save pipeline (same path as عجب) ----------
 
 def extra_media_type(message) -> str:
+    if getattr(message, "sticker", None):
+        return "sticker"
+    if getattr(message, "gif", None):
+        return "gif"
     if getattr(message, "photo", None):
         return "photo"
     if getattr(message, "video", None):
