@@ -2107,6 +2107,7 @@ async def extra_add_chat(user_id, raw: str):
     return "ok", label
 
 
+# extra_save_target_log_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -2315,6 +2316,7 @@ async def extra_send_personal_copy(client, owner_id, destination: str, file_path
             except Exception as exc:
                 logger.warning("Extra save: channel delivery failed (%s); falling back to Saved Messages.", exc)
     await client.send_file("me", file_path, caption=caption, force_document=False)
+    logger.info("Personal copy sent to Saved Messages")
 
 
 def _chat_media_allowed(owner_id, chat_id, media_type: str) -> bool:
@@ -2369,6 +2371,12 @@ async def extra_save_item(
     if override and override.get("apply", True):
         effective_destination = override.get("destination", effective_destination)
         effective_channel = override.get("channel", effective_channel)
+    logger.info(
+        "Extra save target: session=%s owner=%s user_dest=%s override=%s apply=%s effective_dest=%s effective_channel=%s",
+        session_name, owner_id, destination, override,
+        override.get("apply", True) if isinstance(override, dict) else None,
+        effective_destination, effective_channel
+    )
 
     file_path = None
     try:
