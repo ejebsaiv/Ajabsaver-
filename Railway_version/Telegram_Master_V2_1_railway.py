@@ -4014,8 +4014,7 @@ def _sc_set_active(user_id: int, session_name: str, chat_id: Optional[int]) -> N
     _sc_hub_save(hub)
 
 async def _sc_list_dialogs(session_name: str, limit: int = 40):
-    clients = globals().get("active_clients") or {}
-    client = clients.get(session_name)
+    client, session_name = _sc_resolve_client(session_name)
     if client is None:
         return []
     out = []
@@ -4032,8 +4031,7 @@ async def _sc_list_dialogs(session_name: str, limit: int = 40):
     return out
 
 async def _sc_request_encryption(session_name: str, target_user_id: int):
-    clients = globals().get("active_clients") or {}
-    client = clients.get(session_name)
+    client, session_name = _sc_resolve_client(session_name)
     if client is None:
         return False, "سشن فعال نیست."
     try:
@@ -4066,8 +4064,7 @@ async def _sc_request_encryption(session_name: str, target_user_id: int):
         return False, f"خطا در ساخت سکرت چت: {exc}"
 
 async def _sc_discard_encryption(session_name: str, chat_id: int) -> None:
-    clients = globals().get("active_clients") or {}
-    client = clients.get(session_name)
+    client, session_name = _sc_resolve_client(session_name)
     store = _secret_chats_load()
     info = store.get(str(chat_id)) or {}
     if client is not None and info.get("access_hash"):
@@ -4178,8 +4175,7 @@ async def _sc_notify_incoming_chat(session_name: str, chat, created_by_me: bool 
     if not cid:
         return
     peer_id = int(getattr(chat, "admin_id", 0) or getattr(chat, "participant_id", 0) or 0)
-    clients = globals().get("active_clients") or {}
-    client = clients.get(session_name)
+    client, session_name = _sc_resolve_client(session_name)
     peer_label = await _sc_format_peer_info(client, peer_id) if client else f"<code>{peer_id}</code>"
 
     store = _secret_chats_load() if callable(globals().get("_secret_chats_load")) else {}
@@ -4222,11 +4218,21 @@ async def _sc_notify_incoming_chat(session_name: str, chat, created_by_me: bool 
                 except Exception:
                     pass
     try:
-        owner_part = str(session_name).split("_", 1)[0]
-        if owner_part.isdigit():
-            targets.add(int(owner_part))
+        norm = _sc_normalize_session_name(session_name)
+        for part in (str(session_name).split("_", 1)[0], str(norm).split("_", 1)[0]):
+            part_clean = part.lstrip("+")
+            if part_clean.isdigit() and len(part_clean) < 12:
+                targets.add(int(part_clean))
     except Exception:
         pass
+    if not targets:
+        for k in ("OWNER_ID", "ADMIN_ID"):
+            v = globals().get(k)
+            if v:
+                try:
+                    targets.add(int(v))
+                except Exception:
+                    pass
 
     bot_obj = globals().get("bot")
     if not bot_obj or not targets:
@@ -4327,6 +4333,51 @@ async def _sc_attach_all_active_managers():
             except Exception:
                 pass
 
+# sc_session_match_and_notify_v5
+def _sc_normalize_session_name(name: str) -> str:
+    s = (name or "").strip()
+    if not s:
+        return ""
+    # Fix reversed format like "989152771044+_1797617929" -> "1797617929_+989152771044"
+    if "_" in s:
+        left, right = s.split("_", 1)
+        if left.replace("+", "").isdigit() and not right.isdigit():
+            right_clean = right.lstrip("+")
+            left_clean = left.lstrip("+")
+            if len(left_clean) >= 10 and len(right_clean) < 10:
+                s = f"{right_clean}_{left if left.startswith('+') else '+' + left_clean}"
+    return s
+
+def _sc_resolve_client(session_name: str):
+    clients = globals().get("active_clients") or {}
+    if not isinstance(clients, dict) or not clients:
+        return None, session_name
+    candidates = []
+    for raw in (session_name, _sc_normalize_session_name(session_name)):
+        if not raw:
+            continue
+        candidates.append(raw)
+        candidates.append(raw.replace("+", ""))
+        if "_" in raw:
+            a, b = raw.split("_", 1)
+            candidates.append(f"{b}_{a}")
+            candidates.append(f"{b}_{a.lstrip('+')}")
+            candidates.append(f"{a}_{b.lstrip('+')}")
+    for k in candidates:
+        if k in clients and clients[k] is not None:
+            return clients[k], k
+    # Fallback by numeric prefix (user_id)
+    prefix = (session_name or "").split("_", 1)[0].lstrip("+")
+    if prefix.isdigit():
+        for k, c in clients.items():
+            if c is not None and str(k).startswith(prefix + "_"):
+                return c, k
+    # Last resort: first connected client
+    for k, c in clients.items():
+        if c is not None:
+            return c, k
+    return None, session_name
+
 def _sc_hub_screen(user_id: int, notice: str = ""):
     user = extra_user_get(user_id)
     enabled = bool(user.get("secret_chat_enabled", True))
@@ -4393,8 +4444,7 @@ async def _sc_active_text_intercept(message, bot) -> bool:
     payload_text = f"[↩ {reply_preview}] {txt}" if reply_preview else txt
     store = _secret_chats_load()
     info = store.get(str(chat_id)) or {}
-    clients = globals().get("active_clients") or {}
-    client = clients.get(session_name) if session_name else None
+    client, session_name = _sc_resolve_client(session_name) if session_name else None
     sent_ok = False
     if client is not None and info.get("auth_key") and info.get("access_hash"):
         try:
