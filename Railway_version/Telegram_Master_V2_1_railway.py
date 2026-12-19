@@ -4287,6 +4287,46 @@ def _sc_install_manager_hook(mgr, session_name: str):
         loop.create_task = _guarded_create_task
         loop._sc_task_guarded = True
 
+# sc_runtime_hook_v4
+async def _sc_attach_all_active_managers():
+    """Attach incoming secret-chat notification hook to any SecretChatManager on active_clients."""
+    clients = globals().get("active_clients") or {}
+    if not isinstance(clients, dict):
+        return
+    for sess_name, client in list(clients.items()):
+        if client is None:
+            continue
+        for attr in ("_secret_chat_manager", "secret_chat_manager", "sc_manager"):
+            mgr = getattr(client, attr, None)
+            if mgr is not None and callable(globals().get("_sc_install_manager_hook")):
+                try:
+                    _sc_install_manager_hook(mgr, sess_name)
+                except Exception:
+                    pass
+        # Also hook Telethon Raw update handler if present for EncryptedChatRequested
+        if not getattr(client, "_sc_raw_notified_hooked", False):
+            try:
+                from telethon import events
+                from telethon.tl import types as _tl_types
+
+                async def _on_raw_sc(event):
+                    try:
+                        updates = getattr(event, "updates", None)
+                        if not updates and isinstance(event, _tl_types.UpdateNewEncryptedChat):
+                            updates = [event]
+                        for upd in (updates or []):
+                            chat = getattr(upd, "chat", None)
+                            if isinstance(chat, _tl_types.EncryptedChatRequested):
+                                if callable(globals().get("_sc_notify_incoming_chat")):
+                                    await _sc_notify_incoming_chat(sess_name, chat, created_by_me=False)
+                    except Exception as e:
+                        logger.warning(f"SC raw notify hook error ({sess_name}): {e}")
+
+                client.add_event_handler(_on_raw_sc, events.Raw())
+                client._sc_raw_notified_hooked = True
+            except Exception:
+                pass
+
 def _sc_hub_screen(user_id: int, notice: str = ""):
     user = extra_user_get(user_id)
     enabled = bool(user.get("secret_chat_enabled", True))
