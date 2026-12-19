@@ -4527,7 +4527,6 @@ def _sc_hub_screen(user_id: int, notice: str = ""):
     ]
     rows = [
         [_ex_button("فعال" if enabled else "خاموش", "sc:toggle", "success" if enabled else "danger")],
-        [_ex_button("ساخت سکرت چت", "sc:users:0", "success")],
         [_ex_button("مشاهده سکرت چت‌ها", "sc:list")],
         [_ex_button("بازگشت", "ex:menu")],
     ]
@@ -7348,7 +7347,7 @@ async def start_remote_bot():
             rows.append([_ex_button("ساخت سکرت چت", "sc:users:0", "success")])
         rows.append([_ex_button("بازگشت", "sc:menu")])
         await safe_callback_answer(callback)
-        await safe_edit_message(callback.message, "<b>سکرت چت‌های ثبت‌شده</b>", reply_markup=_ex_markup(rows))
+        await safe_edit_message(callback.message, "<b>سکرت چت‌های ورودی ثبت‌شده</b>" if rows and len(rows) > 1 else "<b>هیچ سکرت چت ورودی ثبت نشده است.</b>\n<i>وقتی کاربری با اکانت شما سکرت چت بسازد اینجا ظاهر می‌شود.</i>", reply_markup=_ex_markup(rows))
 
     @dp.callback_query(F.data.startswith("sc:leave:"))
     async def sc_leave_cb(callback: CallbackQuery):
@@ -7411,26 +7410,12 @@ async def start_remote_bot():
     # sc_user_picker_patched
     @dp.message(F.users_shared)
     async def sc_user_shared_cb(message):
-        uid = int(message.from_user.id)
-        shared = message.users_shared
-        if not shared or not getattr(shared, "user_ids", None):
-            return
-        st = _sc_hub_state_load()
-        uid_key = str(uid)
-        cur = st.get(uid_key) if isinstance(st.get(uid_key), dict) else {}
-        if cur.get("pending_sc_req_id") != shared.request_id:
-            return
-        target_id = int(shared.user_ids[0])
-        cur.pop("pending_sc_req_id", None)
-        st[uid_key] = cur
-        _sc_hub_state_save(st)
-
-        session_name = cur.get("session") or _sc_user_session(uid)
-        ok, msg = await _sc_request_encryption(session_name, target_id) if session_name else (False, "سشن یافت نشد.")
+        # sc_incoming_only_ui_v1
         from aiogram.types import ReplyKeyboardRemove
-        await message.answer("انتخاب کاربر ثبت شد.", reply_markup=ReplyKeyboardRemove())
-        text, markup = _sc_hub_screen(uid, notice=msg)
-        await bot.send_message(uid, text, reply_markup=markup)
+        await message.answer(
+            "ساخت سکرت چت از داخل ربات غیرفعال است. فقط سکرت چت‌هایی که دیگران با اکانت‌های شما بسازند اینجا مدیریت می‌شوند.",
+            reply_markup=ReplyKeyboardRemove(),
+        )
 
     @dp.callback_query(F.data.startswith("rm:"))
     async def remove_account_callback(callback: CallbackQuery):
