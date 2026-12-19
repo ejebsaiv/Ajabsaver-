@@ -4494,6 +4494,23 @@ async def _sc_send_to_bound_chat(chat_id: int, text: str, fallback_session: str 
             return False, f"خطای ارسال در سکرت چت: {e}"
     return False, "امکان ارسال پیام در این سکرت چت وجود ندارد."
 
+# sc_live_bridge_v9
+def _sc_latest_chat_for_session(session_name: str = "") -> dict:
+    load_fn = globals().get("_secret_chats_load")
+    store = load_fn() if callable(load_fn) else {}
+    if not isinstance(store, dict) or not store:
+        return {}
+    norm = _sc_normalize_session_name(session_name) if callable(globals().get("_sc_normalize_session_name")) else session_name
+    for cid in reversed(list(store.keys())):
+        info = store.get(cid)
+        if not isinstance(info, dict):
+            continue
+        s = info.get("session") or ""
+        if not session_name or s in (session_name, norm):
+            return info
+    last_info = store.get(list(store.keys())[-1])
+    return last_info if isinstance(last_info, dict) else {}
+
 def _sc_hub_screen(user_id: int, notice: str = ""):
     user = extra_user_get(user_id)
     enabled = bool(user.get("secret_chat_enabled", True))
@@ -7303,7 +7320,12 @@ async def start_remote_bot():
         uid = callback.from_user.id
         target_id = int(callback.data.split(":")[2])
         session_name = _sc_user_session(uid)
-        ok, msg = await _sc_request_encryption(session_name, target_id) if session_name else (False, "سشن یافت نشد.")
+        # sc_live_bridge_v9_shared
+        if not session_name:
+            _clients = globals().get("active_clients") or {}
+            session_name = next(iter(_clients.keys()), "") if isinstance(_clients, dict) else ""
+        ok, msg = await _sc_request_encryption(session_name, target_id) if session_name else (False, "سشن فعال یافت نشد.")
+        logger.info(f"SC shared user={target_id} session={session_name} ok={ok} msg={msg}")
         await safe_callback_answer(callback, msg[:120], show_alert=not ok)
         text, markup = _sc_hub_screen(uid, notice=msg)
         await safe_edit_message(callback.message, text, reply_markup=markup)
