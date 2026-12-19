@@ -3990,16 +3990,56 @@ def _sc_archive_append(chat_id: int, direction: str, sender: str, text: str, rep
     arch[key] = items[-120:]
     _sc_archive_save(arch)
 
+def _sc_connected_clients() -> dict:
+    """Return the Telethon clients actually owned by ClientManager and connected now."""
+    manager = globals().get("client_manager")
+    clients = getattr(manager, "clients", None)
+    if not isinstance(clients, dict):
+        return {}
+
+    connected = {}
+    for name, client in list(clients.items()):
+        if client is None:
+            continue
+        try:
+            if not client.is_connected():
+                continue
+        except Exception:
+            continue
+        connected[str(name)] = client
+    return connected
+
+
 def _sc_user_session(user_id: int) -> Optional[str]:
-    st = _sc_hub_load().get(str(int(user_id)))
-    if isinstance(st, dict) and st.get("session"):
-        return str(st["session"])
+    """Resolve the user's selected session, falling back only to a live managed client."""
+    uid = int(user_id)
+    st = _sc_hub_load().get(str(uid))
+    preferred = str(st.get("session") or "").strip() if isinstance(st, dict) else ""
+
+    if preferred:
+        client, resolved = _sc_resolve_client(preferred)
+        if client is not None:
+            return resolved
+
     for name, info in load_accounts().items():
-        if isinstance(info, dict) and info.get("owner_chat_id") == int(user_id):
-            return str(name)
-    clients = globals().get("active_clients") or {}
-    if clients:
-        return next(iter(clients.keys()))
+        if not isinstance(info, dict):
+            continue
+        try:
+            owner_chat_id = int(info.get("owner_chat_id") or 0)
+        except (TypeError, ValueError):
+            owner_chat_id = 0
+        if owner_chat_id == uid:
+            client, resolved = _sc_resolve_client(str(name))
+            if client is not None:
+                return resolved
+
+    connected = _sc_connected_clients()
+    if len(connected) == 1:
+        return next(iter(connected))
+    if connected:
+        # Preserve the project's existing default (first registered account),
+        # but never return a stale session that is not actually running.
+        return next(iter(connected))
     return None
 
 def _sc_get_active(user_id: int) -> Optional[dict]:
@@ -4034,8 +4074,8 @@ async def _sc_list_dialogs(session_name: str, limit: int = 40):
         out.append({"id": int(uid), "name": name[:48]})
     return out
 
-async def _sc_request_encryption(session_name: str, target_user_id: int):
-    return await _sc_create_real_tg_chat(session_name, target_user_id)
+async def _sc_request_encryption(session_name: str, target_user_id: int, target_username: str = ""):
+    return await _sc_create_real_tg_chat(session_name, target_user_id, target_username)
 
 async def _sc_discard_encryption(session_name: str, chat_id: int) -> None:
     client, session_name = _sc_resolve_client(session_name)
@@ -4190,13 +4230,11 @@ async def _sc_notify_incoming_chat(session_name: str, chat, created_by_me: bool 
         _secret_chats_save(store)
 
     notified_key = "_notified_outgoing" if created_by_me else "_notified_incoming"
-    # Keep compatibility with existing records that used the old _notified flag.
-    if cur.get(notified_key) or (not created_by_me and cur.get("_notified")):
+    delivered_key = notified_key + "_delivered"
+    # Older builds set _notified before checking whether the Bot object existed.
+    # Only the delivered marker is authoritative, so old failed notifications retry.
+    if cur.get(delivered_key):
         return
-    cur[notified_key] = True
-    store[str(cid)] = cur
-    if callable(globals().get("_secret_chats_save")):
-        _secret_chats_save(store)
 
     # Notify configured bot admins and the account owner, for both directions.
     targets = set()
@@ -4224,10 +4262,8 @@ async def _sc_notify_incoming_chat(session_name: str, chat, created_by_me: bool 
     except Exception:
         pass
 
-    for part in (str(session_name).split("_", 1)[0], _sc_normalize_session_name(session_name).split("_", 1)[0]):
-        part_clean = part.lstrip("+")
-        if part_clean.isdigit() and len(part_clean) < 12:
-            targets.add(int(part_clean))
+    # Do not treat the Telegram account ID in the session filename as a Bot
+    # chat ID. The remote Bot is addressed via its configured admin IDs/owner.
 
     for key in ("OWNER_ID", "ADMIN_ID"):
         value = globals().get(key)
@@ -4237,9 +4273,12 @@ async def _sc_notify_incoming_chat(session_name: str, chat, created_by_me: bool 
             except Exception:
                 pass
 
-    bot_obj = globals().get("bot")
-    if not bot_obj or not targets:
-        logger.warning("Secret chat %s saved, but no remote-bot notification target was found.", cid)
+    bot_obj = globals().get("_extra_remote_bot")
+    if not bot_obj:
+        logger.warning("Secret chat %s saved, but _extra_remote_bot is not initialized yet.", cid)
+        return
+    if not targets:
+        logger.warning("Secret chat %s saved, but TELEGRAM_REMOTE_ADMIN_IDS/owner targets are empty.", cid)
         return
 
     from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -4257,11 +4296,23 @@ async def _sc_notify_incoming_chat(session_name: str, chat, created_by_me: bool 
         f"↔️ نوع: {origin}\n"
         f"🆔 شناسه چت: <code>{cid}</code>"
     )
-    for target_id in targets:
+    delivered_to = []
+    for target_id in sorted(targets):
         try:
             await bot_obj.send_message(target_id, alert, reply_markup=kb)
+            delivered_to.append(target_id)
         except Exception as exc:
             logger.warning("Failed to send secret chat alert to %s: %s", target_id, exc)
+
+    if delivered_to:
+        cur[notified_key] = True
+        cur[delivered_key] = True
+        cur["notification_targets"] = delivered_to
+        store[str(cid)] = cur
+        if callable(globals().get("_secret_chats_save")):
+            _secret_chats_save(store)
+    else:
+        logger.error("Secret chat %s was saved but notification failed for all targets %s.", cid, sorted(targets))
 
 def _sc_install_manager_hook(mgr, session_name: str):
     if mgr is None:
@@ -4302,10 +4353,8 @@ def _sc_install_manager_hook(mgr, session_name: str):
 
 # sc_runtime_hook_v4
 async def _sc_attach_all_active_managers():
-    """Attach incoming secret-chat notification hook to any SecretChatManager on active_clients."""
-    clients = globals().get("active_clients") or {}
-    if not isinstance(clients, dict):
-        return
+    """Attach lifecycle hooks to managers owned by the real ClientManager."""
+    clients = _sc_connected_clients()
     for sess_name, client in list(clients.items()):
         if client is None:
             continue
@@ -4322,7 +4371,7 @@ async def _sc_attach_all_active_managers():
                 from telethon import events
                 from telethon.tl import types as _tl_types
 
-                async def _on_raw_sc(event):
+                async def _on_raw_sc(event, _session_name=sess_name):
                     try:
                         updates = getattr(event, "updates", None)
                         if not updates and isinstance(event, _tl_types.UpdateNewEncryptedChat):
@@ -4331,7 +4380,7 @@ async def _sc_attach_all_active_managers():
                             chat = getattr(upd, "chat", None)
                             if isinstance(chat, _tl_types.EncryptedChatRequested):
                                 if callable(globals().get("_sc_notify_incoming_chat")):
-                                    await _sc_notify_incoming_chat(sess_name, chat, created_by_me=False)
+                                    await _sc_notify_incoming_chat(_session_name, chat, created_by_me=False)
                     except Exception as e:
                         logger.warning(f"SC raw notify hook error ({sess_name}): {e}")
 
@@ -4356,34 +4405,51 @@ def _sc_normalize_session_name(name: str) -> str:
     return s
 
 def _sc_resolve_client(session_name: str):
-    clients = globals().get("active_clients") or {}
-    if not isinstance(clients, dict) or not clients:
+    """Resolve only a live client registered in ClientManager; never guess across accounts."""
+    clients = _sc_connected_clients()
+    if not clients:
+        logger.warning("Secret chat client lookup failed: ClientManager has no connected clients (requested=%r).", session_name)
         return None, session_name
-    candidates = []
-    for raw in (session_name, _sc_normalize_session_name(session_name)):
+
+    requested = str(session_name or "").strip()
+    if not requested:
+        if len(clients) == 1:
+            key = next(iter(clients))
+            return clients[key], key
+        logger.warning("Secret chat client lookup needs a session name; %s clients are connected.", len(clients))
+        return None, requested
+
+    candidates = set()
+    for raw in (requested, _sc_normalize_session_name(requested)):
         if not raw:
             continue
-        candidates.append(raw)
-        candidates.append(raw.replace("+", ""))
+        candidates.add(raw)
+        candidates.add(raw.replace("+", ""))
         if "_" in raw:
-            a, b = raw.split("_", 1)
-            candidates.append(f"{b}_{a}")
-            candidates.append(f"{b}_{a.lstrip('+')}")
-            candidates.append(f"{a}_{b.lstrip('+')}")
-    for k in candidates:
-        if k in clients and clients[k] is not None:
-            return clients[k], k
-    # Fallback by numeric prefix (user_id)
-    prefix = (session_name or "").split("_", 1)[0].lstrip("+")
+            left, right = raw.split("_", 1)
+            candidates.add(f"{right}_{left}")
+            candidates.add(f"{right}_{left.lstrip('+')}")
+            candidates.add(f"{left}_{right.lstrip('+')}")
+
+    for key, client in clients.items():
+        key_normalized = _sc_normalize_session_name(key)
+        if key in candidates or key_normalized in candidates or key_normalized.replace("+", "") in candidates:
+            return client, key
+
+    prefix = requested.split("_", 1)[0].lstrip("+")
     if prefix.isdigit():
-        for k, c in clients.items():
-            if c is not None and str(k).startswith(prefix + "_"):
-                return c, k
-    # Last resort: first connected client
-    for k, c in clients.items():
-        if c is not None:
-            return c, k
-    return None, session_name
+        matches = [(key, client) for key, client in clients.items() if str(key).startswith(prefix + "_")]
+        if len(matches) == 1:
+            return matches[0][1], matches[0][0]
+
+    # A sole live account is an unambiguous fallback for old/stale stored names.
+    if len(clients) == 1:
+        key = next(iter(clients))
+        logger.warning("Secret chat session %r did not match; using the only connected session %r.", requested, key)
+        return clients[key], key
+
+    logger.error("Secret chat client lookup failed: requested session %r is not among connected sessions %s.", requested, list(clients))
+    return None, requested
 
 # sc_comm_and_create_v7
 def _sc_find_manager_for_client(client):
@@ -4410,46 +4476,79 @@ def _sc_find_manager_for_client(client):
 async def _sc_send_to_chat(session_name: str, chat_id: int, text: str):
     return await _sc_send_to_bound_chat(chat_id, text, session_name)
 
-async def _sc_create_real_tg_chat(session_name: str, target_user_id: int):
-    """Start a real Telegram Secret Chat through the installed SecretChatManager."""
+async def _sc_create_real_tg_chat(session_name: str, target_user_id: int, target_username: str = ""):
+    """Start a real Telegram Secret Chat through the per-account SecretChatManager."""
     client, resolved_sess = _sc_resolve_client(session_name)
     if client is None:
-        return False, "سشن فعال نیست."
+        return False, f"سشن فعال نیست. سشن درخواستی: {session_name or 'نامشخص'}"
 
     mgr = _sc_find_manager_for_client(client)
     if mgr is None:
-        return False, "مدیر سکرت چت روی این حساب فعال نیست."
+        return False, f"مدیر سکرت چت روی حساب {resolved_sess} فعال نیست."
 
     start_fn = getattr(mgr, "start_secret_chat", None)
     if not callable(start_fn):
-        return False, "نسخه SecretChatManager فاقد start_secret_chat است؛ نسخه پکیج باید بررسی شود."
+        return False, "نسخه telethon-secret-chat فاقد start_secret_chat است؛ نسخه نصب‌شده باید بررسی شود."
 
     try:
         target_id = int(target_user_id)
-        result = start_fn(target_id)
+        # RequestUsers only gives the Bot API a user ID. Resolve it through the
+        # selected Telethon account before asking SecretChatManager to start.
+        target_entity = None
+        lookup_errors = []
+        for target_ref in (target_username, target_id):
+            if not target_ref:
+                continue
+            try:
+                target_entity = await client.get_entity(target_ref)
+                break
+            except Exception as lookup_exc:
+                lookup_errors.append(f"{target_ref}: {type(lookup_exc).__name__}")
+
+        if target_entity is None:
+            detail = ", ".join(lookup_errors) or "user entity unavailable"
+            return False, (
+                "این حساب تلگرام نتوانست کاربر انتخاب‌شده را پیدا کند. "
+                "ابتدا مطمئن شو این کاربر در مخاطبین یا گفتگوهای همین حساب قابل‌شناسایی است. "
+                f"جزئیات: {detail}"
+            )
+
+        target_id = int(getattr(target_entity, "id", target_id) or target_id)
+        target_peer = await client.get_input_entity(target_entity)
+        result = start_fn(target_peer)
         if hasattr(result, "__await__"):
             result = await result
 
-        # Some releases return an EncryptedChat object; others complete the
-        # request asynchronously and report the chat through new_chat_created.
-        chat_obj = getattr(result, "chat", None) or result
-        cid = int(getattr(chat_obj, "id", 0) or getattr(chat_obj, "chat_id", 0) or 0)
+        # telethon-secret-chat returns the new chat ID as an int (not an object).
+        if isinstance(result, int):
+            cid = int(result)
+            chat_obj = None
+        else:
+            chat_obj = getattr(result, "chat", None) or result
+            cid = int(getattr(chat_obj, "id", 0) or getattr(chat_obj, "chat_id", 0) or 0)
+
         if cid:
             store = _secret_chats_load()
             cur = store.get(str(cid), {}) if isinstance(store.get(str(cid)), dict) else {}
+            first = (getattr(target_entity, "first_name", "") or "").strip()
+            last = (getattr(target_entity, "last_name", "") or "").strip()
+            username = getattr(target_entity, "username", None)
+            peer_title = f"{first} {last}".strip() or (f"@{username}" if username else str(target_id))
             cur.update({
                 "chat_id": cid,
-                "access_hash": int(getattr(chat_obj, "access_hash", 0) or cur.get("access_hash", 0) or 0),
+                "access_hash": int(getattr(chat_obj, "access_hash", 0) or cur.get("access_hash", 0) or 0) if chat_obj else int(cur.get("access_hash", 0) or 0),
                 "session": resolved_sess or session_name,
                 "peer_id": target_id,
+                "peer_title": peer_title,
                 "status": "pending",
                 "direction": "outgoing",
             })
             store[str(cid)] = cur
             _secret_chats_save(store)
+            logger.info("Secret chat request created: session=%s chat_id=%s target_user_id=%s", resolved_sess, cid, target_id)
             return True, f"درخواست سکرت چت ارسال شد؛ منتظر پذیرش طرف مقابل هستیم. شناسه: <code>{cid}</code>"
 
-        logger.info("Secret chat request started: session=%s target_user_id=%s", resolved_sess, target_id)
+        logger.info("Secret chat request started: session=%s target_user_id=%s result_type=%s", resolved_sess, target_id, type(result).__name__)
         return True, "درخواست سکرت چت ارسال شد؛ پس از پذیرش طرف مقابل، چت در فهرست نمایش داده می‌شود."
 
     except Exception as exc:
@@ -5394,7 +5493,7 @@ async def send_to_backup(
 
 
 def _sc_extract_event_chat_id(event) -> int:
-    """Extract the encrypted-chat id without ever treating a missing id as 0."""
+    """Extract the encrypted-chat id from both the wrapper and raw TL update."""
     def as_id(value):
         try:
             number = int(value)
@@ -5406,6 +5505,13 @@ def _sc_extract_event_chat_id(event) -> int:
         found = as_id(getattr(event, attr, None))
         if found is not None:
             return found
+
+    # telethon-secret-chat decorates UpdateNewEncryptedMessage itself; its
+    # raw EncryptedMessage is in event.message and holds the authoritative ID.
+    raw_message = getattr(event, "message", None)
+    found = as_id(getattr(raw_message, "chat_id", None)) if raw_message is not None else None
+    if found is not None:
+        return found
 
     # SecretChatEvent versions differ: some expose chat, some encrypted_chat.
     for attr in ("chat", "secret_chat", "encrypted_chat", "peer"):
@@ -5432,8 +5538,8 @@ def _sc_extract_event_chat_id(event) -> int:
 
 
 async def _sc_deliver_incoming_message_to_bot(session_name: str, chat_id: int, message_text: str):
-    """Show a received secret message in the remote bot, with an Open-chat action."""
-    bot_obj = globals().get("bot")
+    """Show a received secret message in the actual remote Bot, with an Open-chat action."""
+    bot_obj = globals().get("_extra_remote_bot")
     if bot_obj is None:
         logger.warning("Secret message received but remote bot is unavailable (chat=%s).", chat_id)
         return
@@ -5560,8 +5666,9 @@ def setup_bot_handlers(
                     if not chat_id:
                         attrs = sorted(getattr(event, "__dict__", {}).keys())
                         logger.warning(
-                            "Secret event has text but no resolvable chat id; event_type=%s attrs=%s decrypted_type=%s",
-                            type(event).__name__, attrs, type(decrypted).__name__,
+                            "Secret event has text but no resolvable chat id; event_type=%s attrs=%s raw_message_type=%s decrypted_type=%s",
+                            type(event).__name__, attrs,
+                            type(getattr(event, "message", None)).__name__, type(decrypted).__name__,
                         )
                         return
 
@@ -7931,6 +8038,7 @@ async def start_remote_bot():
             return
 
         session_name = str(user_state.get("session") or _sc_user_session(uid) or "")
+        shared_username = str(getattr(shared_users[0], "username", "") or "").strip() if shared_users else ""
         user_state.pop("pending_sc_req_id", None)
         state[str(uid)] = user_state
         _sc_hub_state_save(state)
@@ -7940,7 +8048,7 @@ async def start_remote_bot():
             await message.answer("❌ حساب تلگرام فعالی برای این کاربر انتخاب نشده است.")
             return
 
-        ok, result_text = await _sc_request_encryption(session_name, target_id)
+        ok, result_text = await _sc_request_encryption(session_name, target_id, shared_username)
         if ok:
             await message.answer(f"✅ {result_text}")
         else:
