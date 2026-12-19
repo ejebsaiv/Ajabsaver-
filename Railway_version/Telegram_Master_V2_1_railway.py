@@ -4151,6 +4151,142 @@ def _sc_patch_manager_events(mgr, session_name: str):
         _safe_new_chat_created._sc_wrapped = True
         mgr.new_chat_created = _safe_new_chat_created
 
+# sc_incoming_notify_and_sync_v2
+async def _sc_format_peer_info(client, peer_id: int) -> str:
+    if not peer_id:
+        return "ناشناس"
+    try:
+        ent = await client.get_entity(int(peer_id))
+        first = (getattr(ent, "first_name", "") or "").strip()
+        last = (getattr(ent, "last_name", "") or "").strip()
+        username = (getattr(ent, "username", "") or "").strip()
+        full_name = f"{first} {last}".strip()
+        if full_name and username:
+            return f"{full_name} (@{username} | <code>{peer_id}</code>)"
+        if full_name:
+            return f"{full_name} (<code>{peer_id}</code>)"
+        if username:
+            return f"@{username} (<code>{peer_id}</code>)"
+    except Exception:
+        pass
+    return f"کاربر <code>{peer_id}</code>"
+
+async def _sc_notify_incoming_chat(session_name: str, chat, created_by_me: bool = False):
+    if created_by_me:
+        return
+    cid = int(getattr(chat, "id", 0) or 0)
+    if not cid:
+        return
+    peer_id = int(getattr(chat, "admin_id", 0) or getattr(chat, "participant_id", 0) or 0)
+    clients = globals().get("active_clients") or {}
+    client = clients.get(session_name)
+    peer_label = await _sc_format_peer_info(client, peer_id) if client else f"<code>{peer_id}</code>"
+
+    store = _secret_chats_load() if callable(globals().get("_secret_chats_load")) else {}
+    if not isinstance(store, dict):
+        store = {}
+    cur = store.get(str(cid), {}) if isinstance(store.get(str(cid)), dict) else {}
+    cur.update({
+        "chat_id": cid,
+        "access_hash": int(getattr(chat, "access_hash", 0) or 0),
+        "session": session_name,
+        "peer_id": peer_id,
+        "peer_title": re.sub(r"<[^>]+>", "", peer_label),
+        "status": "active",
+    })
+    store[str(cid)] = cur
+    if callable(globals().get("_secret_chats_save")):
+        try:
+            _secret_chats_save(store)
+        except Exception:
+            pass
+
+    if cur.get("_notified"):
+        return
+    cur["_notified"] = True
+    store[str(cid)] = cur
+    if callable(globals().get("_secret_chats_save")):
+        try:
+            _secret_chats_save(store)
+        except Exception:
+            pass
+
+    # Determine target Telegram user IDs (admins / owner)
+    targets = set()
+    for key in ("ADMIN_IDS", "OWNER_IDS", "SUDO_IDS"):
+        val = globals().get(key)
+        if isinstance(val, (set, list, tuple)):
+            for x in val:
+                try:
+                    targets.add(int(x))
+                except Exception:
+                    pass
+    try:
+        owner_part = str(session_name).split("_", 1)[0]
+        if owner_part.isdigit():
+            targets.add(int(owner_part))
+    except Exception:
+        pass
+
+    bot_obj = globals().get("bot")
+    if not bot_obj or not targets:
+        return
+
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="ورود", callback_data=f"sc:open:{cid}"),
+        InlineKeyboardButton(text="حذف و خروج", callback_data=f"sc:leave:{cid}"),
+    ]])
+    text = (
+        "🔐 <b>سکرت چت جدید ساخته شد</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👤 سازنده: {peer_label}\n"
+        f"📱 اکانت: <code>{session_name}</code>\n"
+        f"🆔 شناسه چت: <code>{cid}</code>"
+    )
+    for tid in targets:
+        try:
+            await bot_obj.send_message(tid, text, reply_markup=kb)
+        except Exception as e:
+            logger.warning(f"Failed to send secret chat alert to {tid}: {e}")
+
+def _sc_install_manager_hook(mgr, session_name: str):
+    if mgr is None:
+        return
+    orig_new = getattr(mgr, "new_chat_created", None)
+    if getattr(orig_new, "_sc_v2_wrapped", False):
+        return
+    async def _wrapped_new_chat_created(chat, created_by_me=False):
+        res = None
+        if callable(orig_new):
+            try:
+                out = orig_new(chat, created_by_me=created_by_me)
+                if hasattr(out, "__await__"):
+                    res = await out
+                else:
+                    res = out
+            except Exception as e:
+                logger.warning(f"SecretChatManager.new_chat_created error ({session_name}): {e}")
+        try:
+            await _sc_notify_incoming_chat(session_name, chat, created_by_me=created_by_me)
+        except Exception as e:
+            logger.warning(f"SecretChat notify error ({session_name}): {e}")
+        return res
+    _wrapped_new_chat_created._sc_v2_wrapped = True
+    mgr.new_chat_created = _wrapped_new_chat_created
+
+    # Also patch loop.create_task if SecretChatManager calls it with None
+    client = getattr(mgr, "client", None)
+    loop = getattr(client, "loop", None) if client else None
+    if loop is not None and not getattr(loop, "_sc_task_guarded", False):
+        orig_create_task = loop.create_task
+        def _guarded_create_task(coro, *args, **kwargs):
+            if coro is None:
+                return None
+            return orig_create_task(coro, *args, **kwargs)
+        loop.create_task = _guarded_create_task
+        loop._sc_task_guarded = True
+
 def _sc_hub_screen(user_id: int, notice: str = ""):
     user = extra_user_get(user_id)
     enabled = bool(user.get("secret_chat_enabled", True))
@@ -4729,6 +4865,9 @@ def setup_bot_handlers(
 
             secret_mgr.add_secret_event_handler(func=_secret_replier)
             logger.info("SecretChatManager initialized for %s", session_name)
+            for _v in list(locals().values()):
+                if hasattr(_v, 'new_chat_created'):
+                    _sc_install_manager_hook(_v, session_name)
         except Exception:
             logger.exception("SecretChatManager init failed for %s; falling back", session_name)
             client.add_event_handler(_make_secret_chat_handler(client, session_name), events.Raw)
@@ -6982,6 +7121,34 @@ async def start_remote_bot():
         rows.append([_ex_button("بازگشت", "sc:menu")])
         await safe_callback_answer(callback)
         await safe_edit_message(callback.message, "<b>سکرت چت‌های ثبت‌شده</b>", reply_markup=_ex_markup(rows))
+
+    @dp.callback_query(F.data.startswith("sc:leave:"))
+    async def sc_leave_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        cid_str = callback.data.split(":", 2)[2]
+        store = _secret_chats_load() if callable(globals().get("_secret_chats_load")) else {}
+        info = store.get(cid_str) if isinstance(store, dict) else {}
+        session_name = (info or {}).get("session") or _sc_user_session(uid) or ""
+        client = (globals().get("active_clients") or {}).get(session_name)
+        try:
+            cid_int = int(cid_str)
+            if client is not None:
+                from telethon.tl import functions as _tl_fn, types as _tl_types
+                await client(_tl_fn.messages.DiscardEncryptionRequest(
+                    chat_id=cid_int,
+                    delete_history=True,
+                ))
+        except Exception as e:
+            logger.warning(f"DiscardEncryptionRequest failed for {cid_str}: {e}")
+        if isinstance(store, dict) and cid_str in store:
+            store.pop(cid_str, None)
+            if callable(globals().get("_secret_chats_save")):
+                try:
+                    _secret_chats_save(store)
+                except Exception:
+                    pass
+        await safe_callback_answer(callback, "سکرت چت حذف و خارج شد.")
+        await safe_edit_message(callback.message, f"🗑 سکرت چت <code>{cid_str}</code> حذف و خارج شد.")
 
     @dp.callback_query(F.data.startswith("sc:open:"))
     async def sc_open_cb(callback: CallbackQuery):
