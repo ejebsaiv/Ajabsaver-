@@ -9152,7 +9152,8 @@ async def start_remote_bot():
         await bot.send_message(chat_id, preview_text, reply_markup=preview_markup)
 
     @dp.message(F.contact)
-    async def handle_contact(message: Message):        # chat_ref_contact: handle contact share inside chat_ref prompt
+    async def handle_contact(message: Message):
+        # chat_ref_contact: handle contact share inside chat_ref prompt
         uid = int(message.from_user.id)
         pstate = _prompt_get(uid)
         if pstate and pstate.get("step") == "chat_ref":
