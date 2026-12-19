@@ -4080,7 +4080,7 @@ async def _sc_discard_encryption(session_name: str, chat_id: int) -> None:
     _secret_chats_save(store)
 
 def _sc_hub_screen(user_id: int, notice: str = ""):
-    user = extra_user_cfg(user_id)
+    user = extra_user_get(user_id)
     enabled = bool(user.get("secret_chat_enabled", True))
     session_name = _sc_user_session(user_id) or "—"
     store = _secret_chats_load()
@@ -6832,7 +6832,7 @@ async def start_remote_bot():
     @dp.callback_query(F.data == "sc:toggle")
     async def sc_toggle_cb(callback: CallbackQuery):
         uid = callback.from_user.id
-        user = extra_user_cfg(uid)
+        user = extra_user_get(uid)
         user["secret_chat_enabled"] = not bool(user.get("secret_chat_enabled", True))
         extra_save_user_cfg(uid, user)
         await safe_callback_answer(callback, "فعال" if user["secret_chat_enabled"] else "خاموش")
