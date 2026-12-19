@@ -3192,7 +3192,6 @@ def _ex_menu_screen(uid: int):
     )
     rows = [
         [_ex_button("حذف خودکار: " + ("روشن" if user["auto_delete_command"] else "خاموش") + " (تغییر)", "ex:autodel")],
-        [_ex_button("فعال" if sc_enabled else "خاموش", "ex:secret_toggle", "success" if sc_enabled else "danger")],
         [_ex_button("سکرت چت", "sc:menu")],
         [_ex_button("دستورهای سفارشی", "ex:cmds")],
         [_ex_button("ذخیره خودکار چت‌ها", "ex:chats")],
@@ -6823,6 +6822,102 @@ async def start_remote_bot():
             ])
         rows.append([('مدیریت', 'admin')])
         await callback.message.edit_text("\n".join(lines), reply_markup=neutral_keyboard(rows))
+
+    @dp.callback_query(F.data == "sc:menu")
+    async def sc_menu_cb(callback: CallbackQuery):
+        await safe_callback_answer(callback)
+        text, markup = _sc_hub_screen(callback.from_user.id)
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    @dp.callback_query(F.data == "sc:toggle")
+    async def sc_toggle_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        user = extra_user_cfg(uid)
+        user["secret_chat_enabled"] = not bool(user.get("secret_chat_enabled", True))
+        extra_save_user_cfg(uid, user)
+        await safe_callback_answer(callback, "فعال" if user["secret_chat_enabled"] else "خاموش")
+        text, markup = _sc_hub_screen(uid)
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    @dp.callback_query(F.data.startswith("sc:users:"))
+    async def sc_users_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        page = int(callback.data.split(":")[2] or 0)
+        session_name = _sc_user_session(uid)
+        dialogs = await _sc_list_dialogs(session_name, limit=48) if session_name else []
+        per_page = 8
+        chunk = dialogs[page * per_page : (page + 1) * per_page]
+        rows = [[_ex_button(d["name"], f"sc:req:{d['id']}")] for d in chunk]
+        nav = []
+        if page > 0:
+            nav.append(_ex_button("قبلی", f"sc:users:{page - 1}"))
+        if (page + 1) * per_page < len(dialogs):
+            nav.append(_ex_button("بعدی", f"sc:users:{page + 1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([_ex_button("بازگشت", "sc:menu")])
+        await safe_callback_answer(callback)
+        await safe_edit_message(callback.message, "<b>انتخاب کاربر برای سکرت چت</b>", reply_markup=_ex_markup(rows))
+
+    @dp.callback_query(F.data.startswith("sc:req:"))
+    async def sc_req_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        target_id = int(callback.data.split(":")[2])
+        session_name = _sc_user_session(uid)
+        ok, msg = await _sc_request_encryption(session_name, target_id) if session_name else (False, "سشن یافت نشد.")
+        await safe_callback_answer(callback, msg[:120], show_alert=not ok)
+        text, markup = _sc_hub_screen(uid, notice=msg)
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    @dp.callback_query(F.data == "sc:list")
+    async def sc_list_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        session_name = _sc_user_session(uid)
+        store = _secret_chats_load() if "_secret_chats_load" in code else _sc_chats_load()
+        rows = []
+        for cid, info in store.items():
+            if not isinstance(info, dict):
+                continue
+            if session_name and info.get("session") and info.get("session") != session_name:
+                continue
+            peer = info.get("peer_id") or info.get("admin_id") or cid
+            st = info.get("status") or "active"
+            rows.append([_ex_button(f"{peer} ({st})", f"sc:open:{cid}")])
+        if not rows:
+            rows.append([_ex_button("ساخت سکرت چت", "sc:users:0", "success")])
+        rows.append([_ex_button("بازگشت", "sc:menu")])
+        await safe_callback_answer(callback)
+        await safe_edit_message(callback.message, "<b>سکرت چت‌های ثبت‌شده</b>", reply_markup=_ex_markup(rows))
+
+    @dp.callback_query(F.data.startswith("sc:open:"))
+    async def sc_open_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        chat_id = int(callback.data.split(":")[2])
+        session_name = _sc_user_session(uid) or ""
+        _sc_set_active(uid, session_name, chat_id)
+        await safe_callback_answer(callback, f"وارد چت {chat_id} شدید")
+        text, markup = _sc_room_screen(uid, chat_id)
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    @dp.callback_query(F.data.startswith("sc:exit:"))
+    async def sc_exit_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        session_name = _sc_user_session(uid) or ""
+        _sc_set_active(uid, session_name, None)
+        await safe_callback_answer(callback, "خارج شدید")
+        text, markup = _sc_hub_screen(uid, notice="از چت خارج شدید.")
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    @dp.callback_query(F.data.startswith("sc:del_exit:"))
+    async def sc_del_exit_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        chat_id = int(callback.data.split(":")[2])
+        session_name = _sc_user_session(uid) or ""
+        await _sc_discard_encryption(session_name, chat_id)
+        _sc_set_active(uid, session_name, None)
+        await safe_callback_answer(callback, "بسته شد؛ آرشیو ربات حفظ شد")
+        text, markup = _sc_hub_screen(uid, notice=f"سکرت چت {chat_id} بسته شد. آرشیو پیام‌ها در ربات باقی ماند.")
+        await safe_edit_message(callback.message, text, reply_markup=markup)
 
     @dp.callback_query(F.data.startswith("rm:"))
     async def remove_account_callback(callback: CallbackQuery):
