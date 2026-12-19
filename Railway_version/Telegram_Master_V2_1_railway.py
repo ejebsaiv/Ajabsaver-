@@ -3180,19 +3180,20 @@ def _ex_menu_screen(uid: int):
     user = extra_user_get(uid)
     state_label = "🟢 روشن" if user["auto_delete_command"] else "⚪ خاموش"
     sc_enabled = secret_chat_is_enabled()
-    sc_label = "🟢 روشن" if sc_enabled else "🔴 خاموش"
+    sc_label = "فعال" if sc_enabled else "خاموش"
     text = (
         "🧩 <b>ذخیره و دستورها</b>\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🗑 حذف خودکار پیام دستور عجب: <b>{state_label}</b>\n"
         "<i>(روشن: پیام دستور بعد از ذخیره یا خطا پاک می‌شود، مثل قبل)</i>\n\n"
-        f"🔒 سکرت چت خودکار: <b>{sc_label}</b>\n\n"
+        f"سکرت چت: <b>{sc_label}</b>\n\n"
         f"⌨ دستورهای سفارشی: <b>{len(user['commands'])}</b>\n"
         f"💾 چت‌های ذخیره خودکار: <b>{len(user['auto_save']['chats'])}</b>"
     )
     rows = [
         [_ex_button("حذف خودکار: " + ("روشن" if user["auto_delete_command"] else "خاموش") + " (تغییر)", "ex:autodel")],
-        [_ex_button(f"🔒 سکرت چت: {'🟢 روشن' if sc_enabled else '🔴 خاموش'} (تغییر)", "ex:secret_toggle")],
+        [_ex_button("فعال" if sc_enabled else "خاموش", "ex:secret_toggle", "success" if sc_enabled else "danger")],
+        [_ex_button("سکرت چت", "sc:menu")],
         [_ex_button("دستورهای سفارشی", "ex:cmds")],
         [_ex_button("ذخیره خودکار چت‌ها", "ex:chats")],
         [_ex_button("ذخیره با لینک", "ex:link")],
@@ -3352,6 +3353,8 @@ def _prompt_set(user_id: int, **fields) -> None:
 
 
 async def extra_user_text_input(message, bot) -> bool:
+    if await _sc_active_text_intercept(message, bot):
+        return True
     """Called first by the remote bot's text handler. Returns True when the text was
     consumed by one of the prompts (add command, add chat, links)."""
     user = getattr(message, "from_user", None)
@@ -3950,6 +3953,220 @@ def _sc_parse_decrypted_message(plain: bytes):
         logger.warning("Secret chat parse failed: %s", exc)
     return None
 
+# secret_chat_hub_patched
+SC_STATE_FILE = SYSTEM_DIR / "secret_chat_hub_state.json"
+SC_ARCHIVE_FILE = SYSTEM_DIR / "secret_chat_archive.json"
+
+def _sc_hub_load() -> dict:
+    d = ConfigManager.load(SC_STATE_FILE, {})
+    return d if isinstance(d, dict) else {}
+
+def _sc_hub_save(d: dict) -> None:
+    ConfigManager.save(SC_STATE_FILE, d)
+
+def _sc_archive_load() -> dict:
+    d = ConfigManager.load(SC_ARCHIVE_FILE, {})
+    return d if isinstance(d, dict) else {}
+
+def _sc_archive_save(d: dict) -> None:
+    ConfigManager.save(SC_ARCHIVE_FILE, d)
+
+def _sc_archive_append(chat_id: int, direction: str, sender: str, text: str, reply_to: str = "") -> None:
+    arch = _sc_archive_load()
+    key = str(int(chat_id))
+    items = arch.get(key)
+    if not isinstance(items, list):
+        items = []
+    items.append({
+        "dir": direction,
+        "sender": str(sender or "")[:64],
+        "text": str(text or "")[:1500],
+        "reply": str(reply_to or "")[:120],
+        "ts": datetime.now().strftime("%H:%M:%S"),
+    })
+    arch[key] = items[-120:]
+    _sc_archive_save(arch)
+
+def _sc_user_session(user_id: int) -> Optional[str]:
+    st = _sc_hub_load().get(str(int(user_id)))
+    if isinstance(st, dict) and st.get("session"):
+        return str(st["session"])
+    for name, info in load_accounts().items():
+        if isinstance(info, dict) and info.get("owner_chat_id") == int(user_id):
+            return str(name)
+    clients = globals().get("active_clients") or {}
+    if clients:
+        return next(iter(clients.keys()))
+    return None
+
+def _sc_get_active(user_id: int) -> Optional[dict]:
+    st = _sc_hub_load().get(str(int(user_id)))
+    if isinstance(st, dict) and st.get("active_chat_id"):
+        return st
+    return None
+
+def _sc_set_active(user_id: int, session_name: str, chat_id: Optional[int]) -> None:
+    hub = _sc_hub_load()
+    key = str(int(user_id))
+    cur = hub.get(key) if isinstance(hub.get(key), dict) else {}
+    cur["session"] = session_name
+    cur["active_chat_id"] = int(chat_id) if chat_id is not None else None
+    hub[key] = cur
+    _sc_hub_save(hub)
+
+async def _sc_list_dialogs(session_name: str, limit: int = 40):
+    clients = globals().get("active_clients") or {}
+    client = clients.get(session_name)
+    if client is None:
+        return []
+    out = []
+    async for dlg in client.iter_dialogs(limit=limit):
+        ent = dlg.entity
+        if getattr(ent, "bot", False) or getattr(ent, "broadcast", False) or getattr(ent, "megagroup", False):
+            continue
+        uid = getattr(ent, "id", None)
+        if not uid:
+            continue
+        name = (getattr(ent, "first_name", "") or "") + (" " + getattr(ent, "last_name", "") if getattr(ent, "last_name", "") else "")
+        name = name.strip() or getattr(ent, "username", None) or str(uid)
+        out.append({"id": int(uid), "name": name[:48]})
+    return out
+
+async def _sc_request_encryption(session_name: str, target_user_id: int):
+    clients = globals().get("active_clients") or {}
+    client = clients.get(session_name)
+    if client is None:
+        return False, "سشن فعال نیست."
+    try:
+        import os as _os
+        from telethon.tl import functions as _tl_fn
+        dh = await client(_tl_fn.messages.GetDhConfigRequest(version=0, random_length=256))
+        p_bytes = getattr(dh, "p", None)
+        g_int = getattr(dh, "g", 2)
+        ent = await client.get_input_entity(int(target_user_id))
+        random_id = int.from_bytes(_os.urandom(4), "big", signed=True) or 123456
+        g_a = _os.urandom(256)
+        res = await client(_tl_fn.messages.RequestEncryptionRequest(user_id=ent, random_id=random_id, g_a=g_a))
+        chat_id = int(getattr(res, "id", 0) or 0)
+        access_hash = int(getattr(res, "access_hash", 0) or 0)
+        store = _secret_chats_load()
+        store[str(chat_id)] = {
+            "chat_id": chat_id,
+            "access_hash": access_hash,
+            "session": session_name,
+            "peer_id": int(target_user_id),
+            "status": "pending",
+            "g_a": g_a.hex(),
+            "p": p_bytes.hex() if isinstance(p_bytes, (bytes, bytearray)) else "",
+            "g": int(g_int),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _secret_chats_save(store)
+        return True, f"درخواست سکرت چت ارسال شد (ID: {chat_id})."
+    except Exception as exc:
+        return False, f"خطا در ساخت سکرت چت: {exc}"
+
+async def _sc_discard_encryption(session_name: str, chat_id: int) -> None:
+    clients = globals().get("active_clients") or {}
+    client = clients.get(session_name)
+    store = _secret_chats_load()
+    info = store.get(str(chat_id)) or {}
+    if client is not None and info.get("access_hash"):
+        try:
+            from telethon.tl import functions as _tl_fn
+            await client(_tl_fn.messages.DiscardEncryptionRequest(chat_id=int(chat_id), delete_history=False))
+        except Exception as exc:
+            logger.warning("DiscardEncryptionRequest failed: %s", exc)
+    store.pop(str(chat_id), None)
+    _secret_chats_save(store)
+
+def _sc_hub_screen(user_id: int, notice: str = ""):
+    user = extra_user_cfg(user_id)
+    enabled = bool(user.get("secret_chat_enabled", True))
+    session_name = _sc_user_session(user_id) or "—"
+    store = _secret_chats_load()
+    count = sum(1 for v in store.values() if isinstance(v, dict) and v.get("session") == session_name)
+    lines = [notice] if notice else []
+    lines += [
+        "<b>سکرت چت</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"وضعیت: <b>{'فعال' if enabled else 'خاموش'}</b>",
+        f"حساب: <code>{_html.escape(session_name)}</code>",
+        f"تعداد سکرت چت‌ها: <b>{count}</b>",
+    ]
+    rows = [
+        [_ex_button("فعال" if enabled else "خاموش", "sc:toggle", "success" if enabled else "danger")],
+        [_ex_button("ساخت سکرت چت", "sc:users:0", "success")],
+        [_ex_button("مشاهده سکرت چت‌ها", "sc:list")],
+        [_ex_button("بازگشت", "ex:menu")],
+    ]
+    return "\n".join(lines), _ex_markup(rows)
+
+def _sc_room_screen(user_id: int, chat_id: int, notice: str = ""):
+    store = _secret_chats_load()
+    info = store.get(str(chat_id)) or {}
+    peer = info.get("peer_id") or info.get("admin_id") or chat_id
+    arch = _sc_archive_load().get(str(chat_id)) or []
+    lines = [notice] if notice else []
+    lines += [
+        f"<b>داخل چت {chat_id} با {peer}</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        "هر پیام متنی یا ریپلی که بفرستی مستقیم به همین سکرت چت می‌رود.",
+        "",
+    ]
+    if not arch:
+        lines.append("پیامی ثبت نشده است.")
+    else:
+        for m in arch[-12:]:
+            tag = "شما" if m.get("dir") == "out" else (m.get("sender") or "طرف مقابل")
+            rep = f" [↩ {m['reply']}]" if m.get("reply") else ""
+            lines.append(f"<code>[{m.get('ts','')}]</code> <b>{_html.escape(tag)}</b>{_html.escape(rep)}: {_html.escape(m.get('text',''))}")
+    rows = [
+        [
+            _ex_button("خروج", f"sc:exit:{chat_id}"),
+            _ex_button("حذف و خروج", f"sc:del_exit:{chat_id}", "danger"),
+        ],
+        [_ex_button("لیست سکرت چت‌ها", "sc:list")],
+    ]
+    return "\n".join(lines), _ex_markup(rows)
+
+async def _sc_active_text_intercept(message, bot) -> bool:
+    uid = int(message.from_user.id)
+    active = _sc_get_active(uid)
+    if not active or not active.get("active_chat_id"):
+        return False
+    chat_id = int(active["active_chat_id"])
+    session_name = active.get("session") or _sc_user_session(uid)
+    txt = (message.text or "").strip()
+    if not txt:
+        return True
+    reply_preview = ""
+    if message.reply_to_message:
+        reply_preview = (message.reply_to_message.text or message.reply_to_message.caption or "")[:60]
+    payload_text = f"[↩ {reply_preview}] {txt}" if reply_preview else txt
+    store = _secret_chats_load()
+    info = store.get(str(chat_id)) or {}
+    clients = globals().get("active_clients") or {}
+    client = clients.get(session_name) if session_name else None
+    sent_ok = False
+    if client is not None and info.get("auth_key") and info.get("access_hash"):
+        try:
+            import os as _os
+            from telethon.tl import functions as _tl_fn, types as _tl_types
+            auth_key = bytes.fromhex(info["auth_key"])
+            random_id = int.from_bytes(_os.urandom(8), "big", signed=True) or 1
+            enc_bytes = _sc_encrypt_payload(auth_key, payload_text, random_id) if "_sc_encrypt_payload" in globals() else payload_text.encode("utf-8")
+            inp = _tl_types.InputEncryptedChat(chat_id=chat_id, access_hash=int(info["access_hash"]))
+            await client(_tl_fn.messages.SendEncryptedRequest(peer=inp, random_id=random_id, data=enc_bytes))
+            sent_ok = True
+        except Exception as exc:
+            logger.warning("SendEncryptedRequest failed: %s", exc)
+    _sc_archive_append(chat_id, "out", "شما", txt, reply_to=reply_preview)
+    status_note = "ارسال شد" if sent_ok else "در آرشیو ثبت شد (چت هنوز در انتظار تایید/کلید است)"
+    text, markup = _sc_room_screen(uid, chat_id, notice=status_note)
+    await bot.send_message(uid, text, reply_markup=markup)
+    return True
+
 async def _sc_save_text(client, session_name: str, chat_id: int, random_id: int, text: str) -> None:
     info = _secret_chats_load().get(str(chat_id), {})
     peer_id = info.get("participant_id")
@@ -4101,6 +4318,7 @@ def _make_secret_chat_handler(client, session_name: str):
             if parsed.get("kind") == "text":
                 text = (parsed.get("text") or "").strip()
                 if text:
+                    _sc_archive_append(chat_id, "in", f"User {chat_id}", text)
                     await _sc_save_text(client, session_name, chat_id, parsed.get("random_id", 0), text)
             elif parsed.get("kind") == "service":
                 logger.info("Secret chat service message on chat_id=%s", chat_id)
@@ -6392,7 +6610,103 @@ async def start_remote_bot():
         rows.append([('مدیریت', 'admin')])
         await callback.message.edit_text("\n".join(lines), reply_markup=neutral_keyboard(rows))
 
-    @dp.callback_query(F.data.startswith("as_stealth:"))
+        @dp.callback_query(F.data == "sc:menu")
+    async def sc_menu_cb(callback: CallbackQuery):
+        await safe_callback_answer(callback)
+        text, markup = _sc_hub_screen(callback.from_user.id)
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    @dp.callback_query(F.data == "sc:toggle")
+    async def sc_toggle_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        user = extra_user_cfg(uid)
+        user["secret_chat_enabled"] = not bool(user.get("secret_chat_enabled", True))
+        extra_save_user_cfg(uid, user)
+        await safe_callback_answer(callback, "فعال" if user["secret_chat_enabled"] else "خاموش")
+        text, markup = _sc_hub_screen(uid)
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    @dp.callback_query(F.data.startswith("sc:users:"))
+    async def sc_users_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        page = int(callback.data.split(":")[2] or 0)
+        session_name = _sc_user_session(uid)
+        dialogs = await _sc_list_dialogs(session_name, limit=48) if session_name else []
+        per_page = 8
+        chunk = dialogs[page * per_page : (page + 1) * per_page]
+        rows = [[_ex_button(d["name"], f"sc:req:{d['id']}")] for d in chunk]
+        nav = []
+        if page > 0:
+            nav.append(_ex_button("قبلی", f"sc:users:{page - 1}"))
+        if (page + 1) * per_page < len(dialogs):
+            nav.append(_ex_button("بعدی", f"sc:users:{page + 1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([_ex_button("بازگشت", "sc:menu")])
+        await safe_callback_answer(callback)
+        await safe_edit_message(callback.message, "<b>انتخاب کاربر برای سکرت چت</b>", reply_markup=_ex_markup(rows))
+
+    @dp.callback_query(F.data.startswith("sc:req:"))
+    async def sc_req_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        target_id = int(callback.data.split(":")[2])
+        session_name = _sc_user_session(uid)
+        ok, msg = await _sc_request_encryption(session_name, target_id) if session_name else (False, "سشن یافت نشد.")
+        await safe_callback_answer(callback, msg[:120], show_alert=not ok)
+        text, markup = _sc_hub_screen(uid, notice=msg)
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    @dp.callback_query(F.data == "sc:list")
+    async def sc_list_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        session_name = _sc_user_session(uid)
+        store = _secret_chats_load()
+        rows = []
+        for cid, info in store.items():
+            if not isinstance(info, dict):
+                continue
+            if session_name and info.get("session") and info.get("session") != session_name:
+                continue
+            peer = info.get("peer_id") or info.get("admin_id") or cid
+            st = info.get("status") or "active"
+            rows.append([_ex_button(f"{peer} ({st})", f"sc:open:{cid}")])
+        if not rows:
+            rows.append([_ex_button("ساخت سکرت چت", "sc:users:0", "success")])
+        rows.append([_ex_button("بازگشت", "sc:menu")])
+        await safe_callback_answer(callback)
+        await safe_edit_message(callback.message, "<b>سکرت چت‌های ثبت‌شده</b>", reply_markup=_ex_markup(rows))
+
+    @dp.callback_query(F.data.startswith("sc:open:"))
+    async def sc_open_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        chat_id = int(callback.data.split(":")[2])
+        session_name = _sc_user_session(uid) or ""
+        _sc_set_active(uid, session_name, chat_id)
+        await safe_callback_answer(callback, f"وارد چت {chat_id} شدید")
+        text, markup = _sc_room_screen(uid, chat_id)
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    @dp.callback_query(F.data.startswith("sc:exit:"))
+    async def sc_exit_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        session_name = _sc_user_session(uid) or ""
+        _sc_set_active(uid, session_name, None)
+        await safe_callback_answer(callback, "خارج شدید")
+        text, markup = _sc_hub_screen(uid, notice="از چت خارج شدید.")
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    @dp.callback_query(F.data.startswith("sc:del_exit:"))
+    async def sc_del_exit_cb(callback: CallbackQuery):
+        uid = callback.from_user.id
+        chat_id = int(callback.data.split(":")[2])
+        session_name = _sc_user_session(uid) or ""
+        await _sc_discard_encryption(session_name, chat_id)
+        _sc_set_active(uid, session_name, None)
+        await safe_callback_answer(callback, "بسته شد؛ آرشیو ربات حفظ شد")
+        text, markup = _sc_hub_screen(uid, notice=f"سکرت چت {chat_id} بسته شد. آرشیو پیام‌ها در ربات باقی ماند.")
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+@dp.callback_query(F.data.startswith("as_stealth:"))
     async def admin_stealth_open_cb(callback: CallbackQuery):
         if not is_admin(callback.from_user.id):
             await answer_denied(callback)
