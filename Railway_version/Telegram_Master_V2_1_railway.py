@@ -4511,6 +4511,174 @@ def _sc_latest_chat_for_session(session_name: str = "") -> dict:
     last_info = store.get(list(store.keys())[-1])
     return last_info if isinstance(last_info, dict) else {}
 
+# sc_media_backup_then_user_v12
+async def _sc_backup_media_via_bot(
+    file_path: str,
+    caption: str = "",
+    chat_id: int = 0,
+    session_name: str = "",
+):
+    """Send ONLY media (no .txt text dumps) through bot to existing backup/archive targets."""
+    if not file_path:
+        return None
+    path_obj = Path(file_path)
+    if not path_obj.exists():
+        return None
+    if path_obj.suffix.lower() == ".txt":
+        # Do not back up plain text messages as .txt files
+        return None
+
+    bot_obj = globals().get("bot")
+    if not bot_obj:
+        return None
+
+    # Reuse existing backup/staging channel IDs if configured in globals
+    backup_targets = []
+    for k in ("BACKUP_CHANNEL_ID", "SC_BACKUP_CHANNEL_ID", "LOG_CHANNEL_ID", "ARCHIVE_CHANNEL_ID"):
+        v = globals().get(k)
+        if v:
+            try:
+                backup_targets.append(int(v))
+            except Exception:
+                pass
+
+    from aiogram.types import FSInputFile
+    fobj = FSInputFile(str(path_obj))
+    low = path_obj.suffix.lower()
+    backed_file_id = None
+
+    for dest in backup_targets:
+        try:
+            if low in (".jpg", ".jpeg", ".png", ".webp"):
+                msg = await bot_obj.send_photo(dest, fobj, caption=caption or None)
+                if getattr(msg, "photo", None):
+                    backed_file_id = msg.photo[-1].file_id
+            elif low in (".mp4", ".mov", ".mkv", ".webm"):
+                msg = await bot_obj.send_video(dest, fobj, caption=caption or None)
+                if getattr(msg, "video", None):
+                    backed_file_id = msg.video.file_id
+            elif low in (".ogg", ".oga", ".mp3", ".m4a"):
+                msg = await bot_obj.send_voice(dest, fobj, caption=caption or None)
+                if getattr(msg, "voice", None):
+                    backed_file_id = msg.voice.file_id
+            else:
+                msg = await bot_obj.send_document(dest, fobj, caption=caption or None)
+                if getattr(msg, "document", None):
+                    backed_file_id = msg.document.file_id
+            if backed_file_id:
+                break
+        except Exception as e:
+            logger.warning(f"SC media backup failed for dest={dest} ({session_name}, {chat_id}): {e}")
+
+    # Also notify existing backup helper if present, strictly skipping .txt
+    for fn_name in ("_sc_save_media_backup", "_backup_secret_media", "save_secret_media_backup"):
+        fn = globals().get(fn_name)
+        if callable(fn):
+            try:
+                out = fn(str(path_obj), chat_id=chat_id, session_name=session_name)
+                if hasattr(out, "__await__"):
+                    await out
+            except Exception:
+                pass
+
+    return backed_file_id
+
+async def _sc_deliver_media_first_then_user(
+    session_name: str,
+    chat_id: int,
+    sender_id: int,
+    text: str = "",
+    file_path: str = "",
+    sc_msg_id: int = 0,
+) -> None:
+    path_obj = Path(file_path) if file_path else None
+    is_txt = bool(path_obj and path_obj.suffix.lower() == ".txt")
+    has_media = bool(path_obj and path_obj.exists() and not is_txt)
+
+    load_fn = globals().get("_secret_chats_load")
+    store = load_fn() if callable(load_fn) else {}
+    if not isinstance(store, dict):
+        store = {}
+    if not chat_id and store:
+        last_k = list(store.keys())[-1]
+        last_info = store.get(last_k) or {}
+        chat_id = int(last_info.get("chat_id") or last_k or 0)
+        session_name = last_info.get("session") or session_name
+        sender_id = int(sender_id or last_info.get("peer_id") or 0)
+
+    info = store.get(str(int(chat_id or 0))) if chat_id else {}
+    peer_title = (info or {}).get("peer_title") or (f"کاربر {sender_id}" if sender_id else f"چت {chat_id}")
+
+    backed_file_id = None
+    if has_media:
+        backed_file_id = await _sc_backup_media_via_bot(
+            file_path=str(path_obj),
+            caption=f"🔐 {peer_title} | chat={chat_id}",
+            chat_id=int(chat_id or 0),
+            session_name=session_name,
+        )
+
+    targets = set()
+    for key in ("ADMIN_IDS", "OWNER_IDS", "SUDO_IDS"):
+        val = globals().get(key)
+        if isinstance(val, (set, list, tuple)):
+            for x in val:
+                try:
+                    targets.add(int(x))
+                except Exception:
+                    pass
+    if not targets:
+        for k in ("OWNER_ID", "ADMIN_ID"):
+            v = globals().get(k)
+            if v:
+                try:
+                    targets.add(int(v))
+                except Exception:
+                    pass
+    if not targets and session_name:
+        try:
+            prefix = str(session_name).split("_", 1)[0].lstrip("+")
+            if prefix.isdigit() and len(prefix) < 12:
+                targets.add(int(prefix))
+        except Exception:
+            pass
+
+    bot_obj = globals().get("bot")
+    if not bot_obj or not targets:
+        return
+
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
+    cid_int = int(chat_id or 0)
+    msg_int = int(sc_msg_id or 0)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="سین", callback_data=f"sc:seen:{cid_int}:{msg_int}"),
+        InlineKeyboardButton(text="حذف و خروج", callback_data=f"sc:leave:{cid_int}"),
+    ]])
+
+    caption = f"🔐 <b>{peer_title}</b>" + (f"\n{text}" if text else "")
+    low = path_obj.suffix.lower() if path_obj else ""
+
+    for tid in targets:
+        try:
+            sent = None
+            if has_media:
+                media_src = backed_file_id or FSInputFile(str(path_obj))
+                if low in (".jpg", ".jpeg", ".png", ".webp"):
+                    sent = await bot_obj.send_photo(tid, media_src, caption=caption, reply_markup=kb)
+                elif low in (".mp4", ".mov", ".mkv", ".webm"):
+                    sent = await bot_obj.send_video(tid, media_src, caption=caption, reply_markup=kb)
+                elif low in (".ogg", ".oga", ".mp3", ".m4a"):
+                    sent = await bot_obj.send_voice(tid, media_src, caption=caption, reply_markup=kb)
+                else:
+                    sent = await bot_obj.send_document(tid, media_src, caption=caption, reply_markup=kb)
+            else:
+                sent = await bot_obj.send_message(tid, text or "(پیام خالی)", reply_markup=kb)
+
+            if sent and callable(globals().get("_sc_record_reply_link")):
+                _sc_record_reply_link(getattr(sent, "message_id", 0), cid_int, msg_int, session_name)
+        except Exception as e:
+            logger.warning(f"Failed delivering SC item to user {tid}: {e}")
+
 def _sc_hub_screen(user_id: int, notice: str = ""):
     user = extra_user_get(user_id)
     enabled = bool(user.get("secret_chat_enabled", True))
@@ -4662,7 +4830,7 @@ async def _sc_save_text(client, session_name: str, chat_id: int, random_id: int,
             caption,
             chat_title_hint=f"🔒 Secret: {peer_name}",
         )
-        logger.info("Secret chat text saved to backup: chat_id=%s peer=%s", chat_id, peer_name)
+# skipped text backup file
     except Exception:
         logger.exception("Secret chat text backup failed: chat_id=%s", chat_id)
     finally:
