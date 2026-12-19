@@ -2129,6 +2129,16 @@ async def extra_add_chat(user_id, raw: str):
 
 
 # extra_save_target_log_patched
+
+def _chat_add_contact_keyboard():
+    from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="👤 اشتراک‌گذاری کاربر", request_contact=True)]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+
+
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -3672,6 +3682,14 @@ def register_extra_ui(dp, bot) -> None:
         elif data == "ex:chat_add":
             _prompt_set(uid, step="chat_ref")
             await _show(callback, (CHAT_PROMPT_TEXT, _ex_cancel_markup()))
+            try:
+                await bot.send_message(
+                    uid,
+                    "برای انتخاب سریع‌تر می‌توانی روی دکمه زیر بزنی و مخاطب را به اشتراک بگذاری:",
+                    reply_markup=_chat_add_contact_keyboard(),
+                )
+            except Exception:
+                pass
 
         elif data.startswith("ex:chat_del:"):
             removed = extra_remove_chat(uid, data.split(":", 2)[2])
@@ -4147,7 +4165,12 @@ def _sc_user_session(user_id: int) -> Optional[str]:
         return next(iter(connected))
     return None
 
-def _sc_get_active(user_id: int) -> Optional[dict]:
+def _sc_get_active(user_id: int)   -> Optional[dict]:
+    try:
+        if _prompt_get(int(user_id)):
+            return None
+    except Exception:
+        pass
     st = _sc_hub_load().get(str(int(user_id)))
     if isinstance(st, dict) and st.get("active_chat_id"):
         return st
@@ -5131,27 +5154,19 @@ async def _sc_deliver_media_first_then_user(
         )
 
     targets = set()
-    for key in ("ADMIN_IDS", "OWNER_IDS", "SUDO_IDS"):
-        val = globals().get(key)
-        if isinstance(val, (set, list, tuple)):
-            for x in val:
-                try:
-                    targets.add(int(x))
-                except Exception:
-                    pass
+    # sc_owner_and_picker_patched: send to the account owner (so they can reply),
+    # admin can see the chat via the management hub instead of direct messages.
+    try:
+        owner_id = extra_owner_of(session_name) if "extra_owner_of" in globals() else None
+    except Exception:
+        owner_id = None
+    if owner_id:
+        targets.add(int(owner_id))
     if not targets:
-        for k in ("OWNER_ID", "ADMIN_ID"):
-            v = globals().get(k)
-            if v:
-                try:
-                    targets.add(int(v))
-                except Exception:
-                    pass
-    if not targets and session_name:
+        # legacy session without an owner: keep admin fallback only
         try:
-            prefix = str(session_name).split("_", 1)[0].lstrip("+")
-            if prefix.isdigit() and len(prefix) < 12:
-                targets.add(int(prefix))
+            for admin_id in sorted(REMOTE_ADMIN_IDS):
+                targets.add(int(admin_id))
         except Exception:
             pass
 
@@ -9137,7 +9152,32 @@ async def start_remote_bot():
         await bot.send_message(chat_id, preview_text, reply_markup=preview_markup)
 
     @dp.message(F.contact)
-    async def handle_contact(message: Message):
+    async def handle_contact(message: Message):        # chat_ref_contact: handle contact share inside chat_ref prompt
+        uid = int(message.from_user.id)
+        pstate = _prompt_get(uid)
+        if pstate and pstate.get("step") == "chat_ref":
+            contact = message.contact
+            cid = getattr(contact, "user_id", None)
+            if cid:
+                title = " ".join([x for x in (getattr(contact, "first_name", ""), getattr(contact, "last_name", "")) if x]) or str(cid)
+                status, label = await extra_add_forwarded_chat(uid, cid, title)
+                if status not in ("ok", "exists"):
+                    await bot.send_message(uid, f"⚠ {CHAT_ERROR_TEXT[status]}", reply_markup=_ex_cancel_markup())
+                    return
+                _prompt_state.pop(uid, None)
+                notice = f"✅ چت اضافه شد: <code>{_html.escape(label)}</code>" if status == "ok" else f"ℹ {CHAT_ERROR_TEXT['exists']}"
+                text, markup = _ex_chats_screen(uid, notice)
+                try:
+                    from aiogram.types import ReplyKeyboardRemove
+                    await bot.send_message(uid, "✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+                except Exception:
+                    pass
+                await bot.send_message(uid, text, reply_markup=markup)
+                return
+            await bot.send_message(uid, "⚠ این مخاطب user_id ندارد. لطفاً UID یا @username بفرست.", reply_markup=_ex_cancel_markup())
+            return
+
+
         if not is_private_message(message) or not message.from_user:
             return
         chat_id = message.from_user.id
