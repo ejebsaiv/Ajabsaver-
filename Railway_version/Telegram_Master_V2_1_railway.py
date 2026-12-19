@@ -4435,6 +4435,65 @@ async def _sc_create_real_tg_chat(session_name: str, target_user_id: int):
         logger.warning(f"RequestEncryptionRequest failed ({resolved_sess or session_name} -> {target_user_id}): {e}")
         return False, f"خطای تلگرام: {e}"
 
+# sc_multi_session_routing_v8
+def _sc_bind_chat_session(chat_id: int, session_name: str, peer_id: int = 0, access_hash: int = 0, status: str = "active") -> None:
+    if not chat_id:
+        return
+    resolver = globals().get("_sc_resolve_client")
+    if callable(resolver):
+        _, resolved_sess = resolver(session_name)
+    else:
+        resolved_sess = session_name
+    load_fn = globals().get("_secret_chats_load")
+    save_fn = globals().get("_secret_chats_save")
+    store = load_fn() if callable(load_fn) else {}
+    if not isinstance(store, dict):
+        store = {}
+    key = str(int(chat_id))
+    cur = store.get(key) if isinstance(store.get(key), dict) else {}
+    cur.update({
+        "chat_id": int(chat_id),
+        "session": resolved_sess or session_name,
+        "peer_id": int(peer_id or cur.get("peer_id") or 0),
+        "access_hash": int(access_hash or cur.get("access_hash") or 0),
+        "status": status or cur.get("status") or "active",
+    })
+    store[key] = cur
+    if callable(save_fn):
+        try:
+            save_fn(store)
+        except Exception:
+            pass
+
+async def _sc_send_to_bound_chat(chat_id: int, text: str, fallback_session: str = ""):
+    load_fn = globals().get("_secret_chats_load")
+    store = load_fn() if callable(load_fn) else {}
+    info = store.get(str(int(chat_id))) if isinstance(store, dict) else {}
+    sess = (info or {}).get("session") or fallback_session or ""
+    resolver = globals().get("_sc_resolve_client")
+    client, resolved_sess = resolver(sess) if callable(resolver) else ((globals().get("active_clients") or {}).get(sess), sess)
+    if client is None:
+        return False, "کلاینت متصل برای این سکرت چت پیدا نشد."
+    mgr = _sc_find_manager_for_client(client) if callable(globals().get("_sc_find_manager_for_client")) else None
+    if mgr is None:
+        return False, "SecretChatManager روی این سشن فعال نیست."
+    cid = int(chat_id)
+    for call in (
+        lambda: mgr.send_message(cid, text),
+        lambda: mgr.send_message(chat_id=cid, message=text),
+    ):
+        try:
+            res = call()
+            if hasattr(res, "__await__"):
+                await res
+            return True, "ارسال شد."
+        except TypeError:
+            continue
+        except Exception as e:
+            logger.warning(f"SC bound send failed ({resolved_sess}, {cid}): {e}")
+            return False, f"خطای ارسال در سکرت چت: {e}"
+    return False, "امکان ارسال پیام در این سکرت چت وجود ندارد."
+
 def _sc_hub_screen(user_id: int, notice: str = ""):
     user = extra_user_get(user_id)
     enabled = bool(user.get("secret_chat_enabled", True))
