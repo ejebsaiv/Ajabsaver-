@@ -5,6 +5,6 @@ cryptography>=42
 qrcode[pil]>=7.4
 # Optional Google Drive backup (service account)
 google-auth>=2.20
-google-api-python-client>=2.100
+google-api-python-client>=2.204.1
 telethon-secret-chat
 tg-secret
