@@ -3519,6 +3519,19 @@ def force_join_save(data: dict) -> None:
         logger.warning("force_join_save failed: %s", exc)
 
 # broadcast_copy_entities_patched
+# broadcast_preview_html_fix_patched
+import re as _bcast_re
+
+def _sanitize_broadcast_preview_html(raw_html: str) -> str:
+    txt = str(raw_html or "")
+    if not txt:
+        return ""
+    # Strip incomplete blockquote/pre/code tags caused by slicing html_text
+    txt = _bcast_re.sub(r"<blockquote[^>]*>.*?</blockquote>", "", txt, flags=_bcast_re.DOTALL | _bcast_re.IGNORECASE)
+    txt = _bcast_re.sub(r"</?blockquote[^>]*>", "", txt, flags=_bcast_re.IGNORECASE)
+    txt = _bcast_re.sub(r"</?(?:pre|code)[^>]*>", "", txt, flags=_bcast_re.IGNORECASE)
+    return txt.strip()[:280]
+
 def _broadcast_capture(message) -> Optional[dict]:
     caption = ""
     if getattr(message, "caption", None):
@@ -6653,9 +6666,9 @@ async def start_remote_bot():
                 [('✅ ارسال', 'broadcast_confirm')],
                 [('❌ لغو', 'cancel_add')],
             ])
-            preview_caption = captured.get("preview_caption", "")
+            preview_caption = _sanitize_broadcast_preview_html(captured.get("preview_caption", ""))
             mode_line = "📨 حالت: فوروارد مستقیم" if captured.get("mode") == "forward" else "📋 حالت: کپی با حفظ فرمت (لینک/نقل‌قول/مدیا)"
-            body = f"<blockquote>{preview_caption}</blockquote>" if preview_caption else ""
+            body = f"<blockquote>{_html.escape(preview_caption)}</blockquote>" if preview_caption else ""
             preview_text = (
                 "📢 <b>پیش‌نمایش پیام همگانی</b>\n"
                 "━━━━━━━━━━━━━━━━━━\n"
@@ -6663,7 +6676,17 @@ async def start_remote_bot():
                 f"{mode_line}\n"
                 + body
             )
-            await bot.send_message(chat_id, preview_text, reply_markup=preview_markup)
+            try:
+                await bot.send_message(chat_id, preview_text, reply_markup=preview_markup)
+            except Exception as _prev_exc:
+                logger.warning("Broadcast preview HTML fallback: %s", _prev_exc)
+                fallback_text = (
+                    f"📢 پیش‌نمایش پیام همگانی\n"
+                    f"تعداد گیرندگان: {len(recipients)}\n"
+                    f"{mode_line}\n"
+                    f"{preview_caption}"
+                )[:4000]
+                await bot.send_message(chat_id, fallback_text, parse_mode=None, reply_markup=preview_markup)
             return
 
         if step not in ("phone_code", "phone_password", "qr_password"):
