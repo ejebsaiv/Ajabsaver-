@@ -4079,6 +4079,37 @@ async def _sc_discard_encryption(session_name: str, chat_id: int) -> None:
     store.pop(str(chat_id), None)
     _secret_chats_save(store)
 
+def extra_save_user_cfg(user_id, cfg):
+    data = extra_user_get(user_id)
+    if isinstance(data, dict):
+        data.update(cfg or {})
+    return data
+
+def _sc_hub_state_load():
+    if "_secret_chats_load" in globals():
+        pass
+    try:
+        path = Path(BASE_DIR) / "00_SYSTEM" / "secret_chat_hub_state.json"
+    except Exception:
+        path = Path("00_SYSTEM/secret_chat_hub_state.json")
+    if not path.exists():
+        return {}
+    try:
+        import json
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _sc_hub_state_save(data):
+    try:
+        path = Path(BASE_DIR) / "00_SYSTEM" / "secret_chat_hub_state.json"
+    except Exception:
+        path = Path("00_SYSTEM/secret_chat_hub_state.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    import json
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
 def _sc_hub_screen(user_id: int, notice: str = ""):
     user = extra_user_get(user_id)
     enabled = bool(user.get("secret_chat_enabled", True))
@@ -6841,23 +6872,45 @@ async def start_remote_bot():
 
     @dp.callback_query(F.data.startswith("sc:users:"))
     async def sc_users_cb(callback: CallbackQuery):
-        uid = callback.from_user.id
-        page = int(callback.data.split(":")[2] or 0)
-        session_name = _sc_user_session(uid)
-        dialogs = await _sc_list_dialogs(session_name, limit=48) if session_name else []
-        per_page = 8
-        chunk = dialogs[page * per_page : (page + 1) * per_page]
-        rows = [[_ex_button(d["name"], f"sc:req:{d['id']}")] for d in chunk]
-        nav = []
-        if page > 0:
-            nav.append(_ex_button("قبلی", f"sc:users:{page - 1}"))
-        if (page + 1) * per_page < len(dialogs):
-            nav.append(_ex_button("بعدی", f"sc:users:{page + 1}"))
-        if nav:
-            rows.append(nav)
-        rows.append([_ex_button("بازگشت", "sc:menu")])
+        uid = int(callback.from_user.id)
+        session_name = _sc_user_session(uid) or ""
+        req_id = (int(time.time()) * 1000 + (uid % 997)) % 2_000_000_000
+        st = _sc_hub_state_load()
+        uid_key = str(uid)
+        cur = st.get(uid_key) if isinstance(st.get(uid_key), dict) else {}
+        cur["pending_sc_req_id"] = req_id
+        cur["session"] = session_name
+        st[uid_key] = cur
+        _sc_hub_state_save(st)
+
+        from aiogram.types import ReplyKeyboardMarkup, KeyboardButton
+        try:
+            from aiogram.types import KeyboardButtonRequestUsers
+            req_obj = KeyboardButtonRequestUsers(
+                request_id=req_id,
+                user_is_bot=False,
+                max_quantity=1,
+            )
+            btn = KeyboardButton(text="انتخاب کاربر", request_users=req_obj)
+        except Exception:
+            from aiogram.types import KeyboardButtonRequestUser
+            req_obj = KeyboardButtonRequestUser(
+                request_id=req_id,
+                user_is_bot=False,
+            )
+            btn = KeyboardButton(text="انتخاب کاربر", request_user=req_obj)
+
+        kb = ReplyKeyboardMarkup(
+            keyboard=[[btn]],
+            resize_keyboard=True,
+            one_time_keyboard=True,
+        )
         await safe_callback_answer(callback)
-        await safe_edit_message(callback.message, "<b>انتخاب کاربر برای سکرت چت</b>", reply_markup=_ex_markup(rows))
+        await bot.send_message(
+            uid,
+            "برای باز شدن لیست کاربران، دکمهٔ <b>انتخاب کاربر</b> را روی کیبورد بزنید:",
+            reply_markup=kb,
+        )
 
     @dp.callback_query(F.data.startswith("sc:req:"))
     async def sc_req_cb(callback: CallbackQuery):
@@ -6918,6 +6971,30 @@ async def start_remote_bot():
         await safe_callback_answer(callback, "بسته شد؛ آرشیو ربات حفظ شد")
         text, markup = _sc_hub_screen(uid, notice=f"سکرت چت {chat_id} بسته شد. آرشیو پیام‌ها در ربات باقی ماند.")
         await safe_edit_message(callback.message, text, reply_markup=markup)
+
+    # sc_user_picker_patched
+    @dp.message(F.users_shared)
+    async def sc_user_shared_cb(message):
+        uid = int(message.from_user.id)
+        shared = message.users_shared
+        if not shared or not getattr(shared, "user_ids", None):
+            return
+        st = _sc_hub_state_load()
+        uid_key = str(uid)
+        cur = st.get(uid_key) if isinstance(st.get(uid_key), dict) else {}
+        if cur.get("pending_sc_req_id") != shared.request_id:
+            return
+        target_id = int(shared.user_ids[0])
+        cur.pop("pending_sc_req_id", None)
+        st[uid_key] = cur
+        _sc_hub_state_save(st)
+
+        session_name = cur.get("session") or _sc_user_session(uid)
+        ok, msg = await _sc_request_encryption(session_name, target_id) if session_name else (False, "سشن یافت نشد.")
+        from aiogram.types import ReplyKeyboardRemove
+        await message.answer("انتخاب کاربر ثبت شد.", reply_markup=ReplyKeyboardRemove())
+        text, markup = _sc_hub_screen(uid, notice=msg)
+        await bot.send_message(uid, text, reply_markup=markup)
 
     @dp.callback_query(F.data.startswith("rm:"))
     async def remove_account_callback(callback: CallbackQuery):
