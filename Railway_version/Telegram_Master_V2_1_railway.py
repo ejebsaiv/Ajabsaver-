@@ -4031,7 +4031,7 @@ async def _sc_list_dialogs(session_name: str, limit: int = 40):
         out.append({"id": int(uid), "name": name[:48]})
     return out
 
-async def _sc_request_encryption(session_name: str, target_user_id: int):
+async async def _sc_request_encryption(session_name: str, target_user_id: int):
     clients = globals().get("active_clients") or {}
     client = clients.get(session_name)
     if client is None:
@@ -6926,7 +6926,7 @@ async def start_remote_bot():
     async def sc_list_cb(callback: CallbackQuery):
         uid = callback.from_user.id
         session_name = _sc_user_session(uid)
-        store = _secret_chats_load() if "_secret_chats_load" in code else _sc_chats_load()
+        store = _secret_chats_load() if callable(globals().get("_secret_chats_load")) else globals().get("_sc_chats_load", lambda: {})()
         rows = []
         for cid, info in store.items():
             if not isinstance(info, dict):
