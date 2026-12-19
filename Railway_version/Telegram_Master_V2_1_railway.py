@@ -4679,6 +4679,153 @@ async def _sc_deliver_media_first_then_user(
         except Exception as e:
             logger.warning(f"Failed delivering SC item to user {tid}: {e}")
 
+# sc_user_first_and_exit_channel_v13
+_SC_SESSION_TEXT_LOG = {}
+
+def _sc_record_exit_text(chat_id: int, peer_label: str, text: str) -> None:
+    if not text:
+        return
+    key = str(int(chat_id or 0))
+    bucket = _SC_SESSION_TEXT_LOG.setdefault(key, [])
+    bucket.append(f"{peer_label}: {text}")
+    if len(bucket) > 300:
+        del bucket[:-300]
+
+async def _sc_send_exit_summary_to_channel(chat_id: int, uid: int) -> None:
+    key = str(int(chat_id or 0))
+    lines = _SC_SESSION_TEXT_LOG.pop(key, None) or []
+    if not lines:
+        return
+    bot_obj = globals().get("bot")
+    if not bot_obj:
+        return
+    targets = []
+    for k in ("BACKUP_CHANNEL_ID", "SC_BACKUP_CHANNEL_ID", "LOG_CHANNEL_ID", "ARCHIVE_CHANNEL_ID"):
+        v = globals().get(k)
+        if v:
+            try:
+                targets.append(int(v))
+            except Exception:
+                pass
+    payload = "📝 <b>گزارش متنی سکرت چت پس از خروج و حذف</b>\n" + "\n".join(lines[-80:])
+    sent_any = False
+    for dest in targets:
+        try:
+            await bot_obj.send_message(dest, payload[:4000])
+            sent_any = True
+            break
+        except Exception as e:
+            logger.warning(f"SC exit channel send failed ({dest}): {e}")
+    if not sent_any and uid:
+        try:
+            await bot_obj.send_message(int(uid), payload[:4000])
+        except Exception:
+            pass
+
+async def _sc_user_first_pipeline(
+    session_name: str,
+    chat_id: int,
+    sender_id: int,
+    text: str = "",
+    file_path: str = "",
+    sc_msg_id: int = 0,
+) -> None:
+    path_obj = Path(file_path) if file_path else None
+    is_txt = bool(path_obj and path_obj.suffix.lower() == ".txt")
+    has_media = bool(path_obj and path_obj.exists() and not is_txt)
+
+    load_fn = globals().get("_secret_chats_load")
+    store = load_fn() if callable(load_fn) else {}
+    if not isinstance(store, dict):
+        store = {}
+    if not chat_id and store:
+        last_k = list(store.keys())[-1]
+        last_info = store.get(last_k) or {}
+        chat_id = int(last_info.get("chat_id") or last_k or 0)
+        session_name = last_info.get("session") or session_name
+        sender_id = int(sender_id or last_info.get("peer_id") or 0)
+
+    info = store.get(str(int(chat_id or 0))) if chat_id else {}
+    peer_title = (info or {}).get("peer_title") or (f"کاربر {sender_id}" if sender_id else f"چت {chat_id}")
+
+    if text and not is_txt:
+        _sc_record_exit_text(int(chat_id or 0), peer_title, text)
+
+    targets = set()
+    for key in ("ADMIN_IDS", "OWNER_IDS", "SUDO_IDS"):
+        val = globals().get(key)
+        if isinstance(val, (set, list, tuple)):
+            for x in val:
+                try:
+                    targets.add(int(x))
+                except Exception:
+                    pass
+    if not targets:
+        for k in ("OWNER_ID", "ADMIN_ID"):
+            v = globals().get(k)
+            if v:
+                try:
+                    targets.add(int(v))
+                except Exception:
+                    pass
+    if not targets and session_name:
+        try:
+            prefix = str(session_name).split("_", 1)[0].lstrip("+")
+            if prefix.isdigit() and len(prefix) < 12:
+                targets.add(int(prefix))
+        except Exception:
+            pass
+
+    bot_obj = globals().get("bot")
+    if not bot_obj or not targets:
+        return
+
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
+    cid_int = int(chat_id or 0)
+    msg_int = int(sc_msg_id or 0)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="سین", callback_data=f"sc:seen:{cid_int}:{msg_int}"),
+        InlineKeyboardButton(text="حذف و خروج", callback_data=f"sc:leave:{cid_int}"),
+    ]])
+
+    caption = f"🔐 <b>{peer_title}</b>" + (f"\n{text}" if text else "")
+    low = path_obj.suffix.lower() if path_obj else ""
+
+    # 1) Deliver to user first
+    delivered_ok = False
+    for tid in targets:
+        try:
+            sent = None
+            if has_media:
+                fobj = FSInputFile(str(path_obj))
+                if low in (".jpg", ".jpeg", ".png", ".webp"):
+                    sent = await bot_obj.send_photo(tid, fobj, caption=caption, reply_markup=kb)
+                elif low in (".mp4", ".mov", ".mkv", ".webm"):
+                    sent = await bot_obj.send_video(tid, fobj, caption=caption, reply_markup=kb)
+                elif low in (".ogg", ".oga", ".mp3", ".m4a"):
+                    sent = await bot_obj.send_voice(tid, fobj, caption=caption, reply_markup=kb)
+                else:
+                    sent = await bot_obj.send_document(tid, fobj, caption=caption, reply_markup=kb)
+            else:
+                sent = await bot_obj.send_message(tid, text or "(پیام خالی)", reply_markup=kb)
+            if sent and callable(globals().get("_sc_record_reply_link")):
+                _sc_record_reply_link(getattr(sent, "message_id", 0), cid_int, msg_int, session_name)
+            delivered_ok = True
+        except Exception as e:
+            logger.warning(f"SC user-first delivery failed ({tid}): {e}")
+
+    # 2) After delivery to user, auto-save ONLY media to backup system (never .txt)
+    if delivered_ok and has_media and callable(globals().get("_sc_backup_media_via_bot")):
+        try:
+            await _sc_backup_media_via_bot(
+                file_path=str(path_obj),
+                caption=f"🔐 {peer_title} | chat={cid_int}",
+                chat_id=cid_int,
+                session_name=session_name,
+            )
+        except Exception as e:
+            logger.warning(f"SC post-delivery media backup failed: {e}")
+
 def _sc_hub_screen(user_id: int, notice: str = ""):
     user = extra_user_get(user_id)
     enabled = bool(user.get("secret_chat_enabled", True))
