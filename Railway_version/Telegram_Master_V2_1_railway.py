@@ -4031,7 +4031,7 @@ async def _sc_list_dialogs(session_name: str, limit: int = 40):
         out.append({"id": int(uid), "name": name[:48]})
     return out
 
-async async def _sc_request_encryption(session_name: str, target_user_id: int):
+async def _sc_request_encryption(session_name: str, target_user_id: int):
     clients = globals().get("active_clients") or {}
     client = clients.get(session_name)
     if client is None:
