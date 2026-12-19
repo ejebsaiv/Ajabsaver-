@@ -4110,6 +4110,47 @@ def _sc_hub_state_save(data):
     import json
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
+
+# sc_manager_safe_wrapper
+def _sc_patch_manager_events(mgr, session_name: str):
+    if mgr is None:
+        return
+    orig_new = getattr(mgr, "new_chat_created", None)
+    if callable(orig_new) and not getattr(orig_new, "_sc_wrapped", False):
+        async def _safe_new_chat_created(chat, created_by_me=False):
+            try:
+                res = orig_new(chat, created_by_me=created_by_me)
+                if hasattr(res, "__await__"):
+                    res = await res
+            except Exception as e:
+                logger.warning(f"Secret chat new_chat_created guard ({session_name}): {e}")
+                res = None
+            try:
+                cid = int(getattr(chat, "id", 0) or 0)
+                peer_id = int(
+                    getattr(chat, "participant_id", 0)
+                    if created_by_me
+                    else getattr(chat, "admin_id", 0)
+                ) or 0
+                if cid:
+                    store = _secret_chats_load() if callable(globals().get("_secret_chats_load")) else {}
+                    cur = store.get(str(cid), {}) if isinstance(store, dict) else {}
+                    cur.update({
+                        "chat_id": cid,
+                        "access_hash": int(getattr(chat, "access_hash", 0) or 0),
+                        "session": session_name,
+                        "peer_id": peer_id or cur.get("peer_id", 0),
+                        "status": "active",
+                    })
+                    store[str(cid)] = cur
+                    if callable(globals().get("_secret_chats_save")):
+                        _secret_chats_save(store)
+            except Exception:
+                pass
+            return res
+        _safe_new_chat_created._sc_wrapped = True
+        mgr.new_chat_created = _safe_new_chat_created
+
 def _sc_hub_screen(user_id: int, notice: str = ""):
     user = extra_user_get(user_id)
     enabled = bool(user.get("secret_chat_enabled", True))
