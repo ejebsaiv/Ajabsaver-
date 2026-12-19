@@ -4031,37 +4031,7 @@ async def _sc_list_dialogs(session_name: str, limit: int = 40):
     return out
 
 async def _sc_request_encryption(session_name: str, target_user_id: int):
-    client, session_name = _sc_resolve_client(session_name)
-    if client is None:
-        return False, "سشن فعال نیست."
-    try:
-        import os as _os
-        from telethon.tl import functions as _tl_fn
-        dh = await client(_tl_fn.messages.GetDhConfigRequest(version=0, random_length=256))
-        p_bytes = getattr(dh, "p", None)
-        g_int = getattr(dh, "g", 2)
-        ent = await client.get_input_entity(int(target_user_id))
-        random_id = int.from_bytes(_os.urandom(4), "big", signed=True) or 123456
-        g_a = _os.urandom(256)
-        res = await client(_tl_fn.messages.RequestEncryptionRequest(user_id=ent, random_id=random_id, g_a=g_a))
-        chat_id = int(getattr(res, "id", 0) or 0)
-        access_hash = int(getattr(res, "access_hash", 0) or 0)
-        store = _secret_chats_load()
-        store[str(chat_id)] = {
-            "chat_id": chat_id,
-            "access_hash": access_hash,
-            "session": session_name,
-            "peer_id": int(target_user_id),
-            "status": "pending",
-            "g_a": g_a.hex(),
-            "p": p_bytes.hex() if isinstance(p_bytes, (bytes, bytearray)) else "",
-            "g": int(g_int),
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        _secret_chats_save(store)
-        return True, f"درخواست سکرت چت ارسال شد (ID: {chat_id})."
-    except Exception as exc:
-        return False, f"خطا در ساخت سکرت چت: {exc}"
+    return await _sc_create_real_tg_chat(session_name, target_user_id)
 
 async def _sc_discard_encryption(session_name: str, chat_id: int) -> None:
     client, session_name = _sc_resolve_client(session_name)
@@ -4377,6 +4347,93 @@ def _sc_resolve_client(session_name: str):
         if c is not None:
             return c, k
     return None, session_name
+
+# sc_comm_and_create_v7
+def _sc_find_manager_for_client(client):
+    if client is None:
+        return None
+    for attr in ("_secret_chat_manager", "secret_chat_manager", "sc_manager"):
+        mgr = getattr(client, attr, None)
+        if mgr is not None and hasattr(mgr, "send_message"):
+            return mgr
+    for v in getattr(client, "__dict__", {}).values():
+        if v is not None and hasattr(v, "send_message") and hasattr(v, "new_chat_created"):
+            return v
+    return None
+
+async def _sc_send_to_chat(session_name: str, chat_id: int, text: str):
+    resolver = globals().get("_sc_resolve_client")
+    if callable(resolver):
+        client, resolved_sess = resolver(session_name)
+    else:
+        clients = globals().get("active_clients") or {}
+        client, resolved_sess = clients.get(session_name), session_name
+    if client is None:
+        return False, "سشن فعال برای ارسال پیدا نشد."
+    mgr = _sc_find_manager_for_client(client)
+    cid = int(chat_id)
+    if mgr is not None:
+        for call in (
+            lambda: mgr.send_message(cid, text),
+            lambda: mgr.send_message(chat_id=cid, message=text),
+        ):
+            try:
+                res = call()
+                if hasattr(res, "__await__"):
+                    await res
+                return True, "ارسال شد."
+            except TypeError:
+                continue
+            except Exception as e:
+                logger.warning(f"SC mgr.send_message failed ({resolved_sess}, {cid}): {e}")
+                return False, f"خطای ارسال در سکرت چت: {e}"
+    return False, "SecretChatManager روی این سشن در دسترس نیست."
+
+async def _sc_create_real_tg_chat(session_name: str, target_user_id: int):
+    resolver = globals().get("_sc_resolve_client")
+    if callable(resolver):
+        client, resolved_sess = resolver(session_name)
+    else:
+        clients = globals().get("active_clients") or {}
+        client, resolved_sess = clients.get(session_name), session_name
+    if client is None:
+        return False, "سشن فعال نیست."
+    try:
+        import os as _os
+        from telethon.tl import functions as _tl_fn, types as _tl_types
+        uid_int = int(target_user_id)
+        try:
+            ent = await client.get_input_entity(uid_int)
+        except Exception:
+            u = await client.get_entity(uid_int)
+            ent = _tl_types.InputUser(user_id=int(u.id), access_hash=int(u.access_hash))
+        dh = await client(_tl_fn.messages.GetDhConfigRequest(version=0, random_length=256))
+        p_bytes = getattr(dh, "p", None)
+        random_id = int.from_bytes(_os.urandom(4), "big", signed=True) or 123456
+        g_a = _os.urandom(256)
+        res = await client(_tl_fn.messages.RequestEncryptionRequest(user_id=ent, random_id=random_id, g_a=g_a))
+        cid = int(getattr(res, "id", 0) or 0)
+        if not cid:
+            return False, "تلگرام شناسه سکرت چت برنگرداند."
+        store = _secret_chats_load() if callable(globals().get("_secret_chats_load")) else {}
+        if not isinstance(store, dict):
+            store = {}
+        store[str(cid)] = {
+            "chat_id": cid,
+            "access_hash": int(getattr(res, "access_hash", 0) or 0),
+            "session": resolved_sess or session_name,
+            "peer_id": uid_int,
+            "status": "pending",
+            "is_real_tg_secret_chat": True,
+            "g_a": g_a.hex(),
+            "p": p_bytes.hex() if isinstance(p_bytes, (bytes, bytearray)) else "",
+        }
+        if callable(globals().get("_secret_chats_save")):
+            _secret_chats_save(store)
+        return True, f"درخواست سکرت چت تلگرام ارسال شد (شناسه: <code>{cid}</code>)."
+    except Exception as e:
+        logger.warning(f"RequestEncryptionRequest failed ({resolved_sess or session_name} -> {target_user_id}): {e}")
+        return False, f"خطای تلگرام: {e}"
 
 def _sc_hub_screen(user_id: int, notice: str = ""):
     user = extra_user_get(user_id)
