@@ -40,11 +40,7 @@ from telethon import TelegramClient, events
 try:
     from telethon_secret_chat import SecretChatManager
 except ImportError:
-    try:
-        # Optional compatibility for a project-local wrapper with the same API.
-        from tg_secret import SecretChatManager
-    except ImportError:
-        SecretChatManager = None
+    SecretChatManager = None
 from telethon.errors import (
     FloodWaitError,
     SessionPasswordNeededError,
@@ -1408,8 +1404,28 @@ async def _send_large_via_staging(client, forum_chat_id, topic_id: int, file_pat
     try:
         staging_entity = await client.get_entity(staging_id)
     except Exception as exc:
-        logger.error("Could not resolve TELEGRAM_STAGING_CHANNEL %s with the user session: %s", staging_raw, exc)
-        return False
+        staging_entity = None
+        wanted_id = _bare_chat_id(staging_raw)
+        if wanted_id is not None:
+            try:
+                async for dialog in client.iter_dialogs():
+                    candidate = getattr(dialog, "entity", None)
+                    if candidate is not None and _bare_chat_id(getattr(candidate, "id", None)) == wanted_id:
+                        staging_entity = candidate
+                        logger.info(
+                            "Resolved staging channel from dialogs: input=%s entity_id=%s title=%r.",
+                            staging_raw, getattr(candidate, "id", None), getattr(candidate, "title", None)
+                        )
+                        break
+            except Exception:
+                logger.exception("Could not search dialogs for staging channel %s.", staging_raw)
+        if staging_entity is None:
+            logger.error(
+                "Could not resolve TELEGRAM_STAGING_CHANNEL %s with the user session: %s. "
+                "Check that this Telethon account is a member of that channel.",
+                staging_raw, exc
+            )
+            return False
     try:
         msg = await client.send_file(
             staging_entity,
@@ -3974,7 +3990,18 @@ def _sc_archive_load() -> dict:
 def _sc_archive_save(d: dict) -> None:
     ConfigManager.save(SC_ARCHIVE_FILE, d)
 
-def _sc_archive_append(chat_id: int, direction: str, sender: str, text: str, reply_to: str = "") -> None:
+def _sc_archive_append(
+    chat_id: int,
+    direction: str,
+    sender: str,
+    text: str,
+    reply_to: str = "",
+    *,
+    random_id: int = 0,
+    media_path: str = "",
+    media_type: str = "",
+) -> None:
+    """Persist every chat item; incoming random_ids power explicit read receipts."""
     arch = _sc_archive_load()
     key = str(int(chat_id))
     items = arch.get(key)
@@ -3985,10 +4012,88 @@ def _sc_archive_append(chat_id: int, direction: str, sender: str, text: str, rep
         "sender": str(sender or "")[:64],
         "text": str(text or "")[:1500],
         "reply": str(reply_to or "")[:120],
-        "ts": datetime.now().strftime("%H:%M:%S"),
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "random_id": int(random_id or 0),
+        "media_path": str(media_path or ""),
+        "media_type": str(media_type or ""),
+        "read": direction != "in" or not bool(random_id),
     })
-    arch[key] = items[-120:]
+    # Do not silently truncate: the final export should contain the complete archive.
+    arch[key] = items
     _sc_archive_save(arch)
+
+
+def _sc_media_archive_dir(chat_id: int) -> Path:
+    folder = BACKUPS_DIR / "SECRET_CHATS" / str(int(chat_id)) / "media"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _sc_decrypted_media_kind(decrypted) -> tuple[str, str, str]:
+    media = getattr(decrypted, "media", None)
+    if media is None:
+        return "", "", ""
+    name = type(media).__name__.lower()
+    mime = str(getattr(media, "mime_type", "") or "")
+    filename = ""
+    for attr in (getattr(media, "attributes", None) or []):
+        attr_name = type(attr).__name__.lower()
+        if "filename" in attr_name:
+            filename = str(getattr(attr, "file_name", "") or getattr(attr, "filename", "") or "")
+        if "audio" in attr_name and getattr(attr, "voice", False):
+            return "voice", filename, mime or "audio/ogg"
+        if "sticker" in attr_name:
+            return "sticker", filename, mime or "image/webp"
+    if "photo" in name:
+        return "photo", filename or "photo.jpg", mime or "image/jpeg"
+    if "video" in name:
+        return "video", filename or "video.mp4", mime or "video/mp4"
+    if "audio" in name:
+        return "audio", filename or "audio.ogg", mime or "audio/ogg"
+    if "externaldocument" in name:
+        return "external_document", filename or "external-media.bin", mime or "application/octet-stream"
+    if "document" in name:
+        return "document", filename or "document.bin", mime or "application/octet-stream"
+    return "document", filename or "attachment.bin", mime or "application/octet-stream"
+
+
+async def _sc_download_incoming_media(manager, decrypted, chat_id: int, random_id: int):
+    """Decrypt and persist an incoming encrypted attachment."""
+    media = getattr(decrypted, "media", None)
+    if media is None:
+        return None, ""
+    kind, filename, _mime = _sc_decrypted_media_kind(decrypted)
+    if kind == "external_document":
+        logger.warning(
+            "External secret document cannot be downloaded by telethon-secret-chat "
+            "(chat_id=%s random_id=%s).", chat_id, random_id
+        )
+        return None, kind
+    try:
+        payload = await manager.download_secret_media(decrypted)
+    except Exception:
+        logger.exception("Secret media download failed (chat_id=%s random_id=%s).", chat_id, random_id)
+        return None, kind
+    if not payload:
+        logger.warning(
+            "Secret media payload is unavailable/unsupported (chat_id=%s random_id=%s media=%s).",
+            chat_id, random_id, type(media).__name__
+        )
+        return None, kind
+
+    safe_name = Path(filename or "").name
+    if not safe_name or safe_name in (".", ".."):
+        suffix = {"photo": ".jpg", "video": ".mp4", "audio": ".ogg", "voice": ".ogg", "sticker": ".webp"}.get(kind, ".bin")
+        safe_name = f"secret_{abs(int(random_id))}{suffix}"
+    safe_name = f"{abs(int(random_id))}_{safe_name}"
+    out_path = _sc_media_archive_dir(chat_id) / safe_name
+    try:
+        out_path.write_bytes(bytes(payload))
+    except OSError:
+        logger.exception("Could not save decrypted secret media to %s.", out_path)
+        return None, kind
+    return out_path, kind
+
 
 def _sc_connected_clients() -> dict:
     """Return the Telethon clients actually owned by ClientManager and connected now."""
@@ -4514,6 +4619,12 @@ async def _sc_create_real_tg_chat(session_name: str, target_user_id: int, target
             )
 
         target_id = int(getattr(target_entity, "id", target_id) or target_id)
+        try:
+            me = await client.get_me()
+            if int(getattr(me, "id", 0) or 0) == target_id:
+                return False, "نمی‌توانی با همان حسابی که انتخاب کرده‌ای سکرت‌چت بسازی؛ یک مخاطب دیگر انتخاب کن."
+        except Exception:
+            logger.debug("Could not verify self-target before starting secret chat.")
         target_peer = await client.get_input_entity(target_entity)
         result = start_fn(target_peer)
         if hasattr(result, "__await__"):
@@ -4591,39 +4702,309 @@ async def _sc_send_to_bound_chat(chat_id: int, text: str, fallback_session: str 
     session_name = (info or {}).get("session") or fallback_session or ""
     client, resolved_sess = _sc_resolve_client(session_name) if session_name else (None, session_name)
     if client is None:
-        return False, "کلاینت متصل برای این سکرت چت پیدا نشد."
+        logger.error("SC text send blocked: no connected client for chat_id=%s session=%r.", chat_id, session_name)
+        return False, "کلاینت متصل برای این سکرت‌چت پیدا نشد."
 
-    mgr = _sc_find_manager_for_client(client)
-    if mgr is None:
+    manager = _sc_find_manager_for_client(client)
+    if manager is None:
+        logger.error("SC text send blocked: SecretChatManager missing for session=%s.", resolved_sess)
+        return False, "SecretChatManager روی این سشن فعال نیست."
+
+    send_fn = getattr(manager, "send_secret_message", None)
+    get_chat = getattr(manager, "get_secret_chat", None)
+    if not callable(send_fn) or not callable(get_chat):
+        logger.error("SC text send API unavailable for session=%s manager=%s.", resolved_sess, type(manager).__name__)
+        return False, "API ارسال متن در نسخه نصب‌شده SecretChatManager پیدا نشد."
+
+    try:
+        # get_secret_chat validates that this secret chat belongs to this manager/session.
+        get_chat(int(chat_id))
+        logger.info(
+            "SC text send attempt: session=%s chat_id=%s manager=%s text_chars=%s.",
+            resolved_sess, chat_id, type(manager).__name__, len(text or "")
+        )
+        result = await send_fn(int(chat_id), text, parse_mode=None)
+        logger.info(
+            "SC text send accepted by Telegram: session=%s chat_id=%s result=%s.",
+            resolved_sess, chat_id, type(result).__name__
+        )
+        return True, "ارسال شد."
+    except Exception as exc:
+        logger.exception("SC text send failed (session=%s chat_id=%s).", resolved_sess, chat_id)
+        return False, f"ارسال ناموفق بود: {type(exc).__name__}: {exc}"
+
+
+def _sc_make_thumbnail(file_path: Path) -> tuple[bytes, int, int]:
+    try:
+        from PIL import Image
+        with Image.open(file_path) as source:
+            image = source.convert("RGB")
+            image.thumbnail((320, 320))
+            buf = io.BytesIO()
+            image.save(buf, format="JPEG", quality=78)
+            return buf.getvalue(), image.width, image.height
+    except Exception:
+        return b"", 0, 0
+
+
+async def _sc_send_media_to_bound_chat(
+    chat_id: int,
+    file_path: str,
+    media_type: str,
+    caption: str = "",
+    fallback_session: str = "",
+    metadata: Optional[dict] = None,
+) -> tuple[bool, str]:
+    """Send an uploaded Bot API file through the selected account's SecretChatManager."""
+    store = _secret_chats_load()
+    info = store.get(str(int(chat_id))) if isinstance(store, dict) else {}
+    session_name = (info or {}).get("session") or fallback_session or ""
+    client, resolved_sess = _sc_resolve_client(session_name) if session_name else (None, session_name)
+    if client is None:
+        return False, "کلاینت متصل برای این سکرت‌چت پیدا نشد."
+    manager = _sc_find_manager_for_client(client)
+    if manager is None:
+        return False, "SecretChatManager روی این سشن فعال نیست."
+
+    path = Path(file_path)
+    if not path.is_file():
+        return False, "فایل رسانه‌ای برای ارسال پیدا نشد."
+    size = path.stat().st_size
+    name = path.name
+    import mimetypes
+    metadata = metadata if isinstance(metadata, dict) else {}
+    mime = str(metadata.get("mime_type") or mimetypes.guess_type(name)[0] or "application/octet-stream")
+    duration = max(0, int(metadata.get("duration") or 0))
+    width = max(0, int(metadata.get("width") or 0))
+    height = max(0, int(metadata.get("height") or 0))
+    try:
+        manager.get_secret_chat(int(chat_id))
+        kind = (media_type or "document").lower()
+        if kind == "photo" and callable(getattr(manager, "send_secret_photo", None)):
+            thumb, tw, th = _sc_make_thumbnail(path)
+            width = height = 0
+            try:
+                from PIL import Image
+                with Image.open(path) as image:
+                    width, height = image.size
+            except Exception:
+                pass
+            result = await manager.send_secret_photo(
+                int(chat_id), str(path), thumb, tw, th, width, height, size, caption=caption or ""
+            )
+        elif kind == "video" and callable(getattr(manager, "send_secret_video", None)):
+            result = await manager.send_secret_video(
+                int(chat_id), str(path), b"", 0, 0,
+                duration, mime, width, height, size, caption=caption or ""
+            )
+        elif kind in ("audio", "voice") and callable(getattr(manager, "send_secret_audio", None)):
+            result = await manager.send_secret_audio(
+                int(chat_id), str(path), duration, mime, size, caption=caption or ""
+            )
+        elif callable(getattr(manager, "send_secret_document", None)):
+            result = await manager.send_secret_document(
+                int(chat_id), str(path), b"", 0, 0, name, mime, size,
+                attributes=[], caption=caption or ""
+            )
+        else:
+            return False, f"ارسال رسانه از نوع {kind} در نسخه فعلی کتابخانه پشتیبانی نمی‌شود."
+
+        logger.info(
+            "SC media send accepted by Telegram: session=%s chat_id=%s type=%s size=%s result=%s.",
+            resolved_sess, chat_id, kind, size, type(result).__name__
+        )
+        return True, "رسانه ارسال شد."
+    except Exception as exc:
+        logger.exception("SC media send failed (session=%s chat_id=%s type=%s).", resolved_sess, chat_id, media_type)
+        return False, f"ارسال رسانه ناموفق بود: {type(exc).__name__}: {exc}"
+
+
+async def _sc_active_media_intercept(message, bot) -> bool:
+    """Consume Bot API media while a secret-chat room is active and send it E2E."""
+    user = getattr(message, "from_user", None)
+    if user is None:
+        return False
+    uid = int(user.id)
+    active = _sc_get_active(uid)
+    if not active or not active.get("active_chat_id"):
+        return False
+
+    chat_id = int(active["active_chat_id"])
+    session_name = active.get("session") or _sc_user_session(uid) or ""
+    media_field = ""
+    media_obj = None
+    for field in ("photo", "video", "animation", "voice", "audio", "video_note", "document", "sticker"):
+        value = getattr(message, field, None)
+        if value:
+            media_field, media_obj = field, value
+            break
+    if media_obj is None:
+        await bot.send_message(uid, "⚠️ نوع رسانه این پیام قابل تشخیص نیست.")
+        return True
+
+    if media_field == "photo":
+        media_obj = media_obj[-1]
+    file_id = getattr(media_obj, "file_id", None)
+    if not file_id:
+        await bot.send_message(uid, "❌ شناسه فایل رسانه از تلگرام دریافت نشد.")
+        return True
+
+    filename = getattr(media_obj, "file_name", None)
+    if not filename:
+        suffix = {
+            "photo": ".jpg", "video": ".mp4", "animation": ".mp4",
+            "voice": ".ogg", "audio": ".mp3", "video_note": ".mp4",
+            "sticker": ".webp"
+        }.get(media_field, ".bin")
+        filename = f"secret_upload_{int(time.time() * 1000)}{suffix}"
+    filename = Path(str(filename)).name
+    archive_dir = _sc_media_archive_dir(chat_id)
+    out_path = archive_dir / f"out_{int(time.time() * 1000)}_{filename}"
+
+    try:
+        tg_file = await bot.get_file(file_id)
+        await bot.download_file(tg_file.file_path, destination=str(out_path))
+    except Exception as exc:
+        logger.exception("Could not download Bot API media for secret chat %s.", chat_id)
+        await bot.send_message(uid, f"❌ دانلود رسانه ناموفق بود: {_html.escape(str(exc)[:250])}")
+        return True
+
+    media_type = {
+        "photo": "photo",
+        "video": "video",
+        "animation": "document",
+        "voice": "voice",
+        "audio": "audio",
+        "video_note": "video",
+        "document": "document",
+        "sticker": "document",
+    }.get(media_field, "document")
+    caption = (getattr(message, "caption", None) or "").strip()
+    media_metadata = {
+        "duration": getattr(media_obj, "duration", 0) or 0,
+        "width": getattr(media_obj, "width", 0) or 0,
+        "height": getattr(media_obj, "height", 0) or 0,
+        "mime_type": getattr(media_obj, "mime_type", "") or "",
+    }
+    sent_ok, note = await _sc_send_media_to_bound_chat(
+        chat_id, str(out_path), media_type, caption, session_name, media_metadata
+    )
+    if not sent_ok:
+        await bot.send_message(uid, f"❌ {_html.escape(str(note))}")
+        return True
+
+    _sc_archive_append(
+        chat_id, "out", "شما",
+        caption or f"[رسانه: {media_field}]",
+        random_id=0, media_path=str(out_path), media_type=media_field,
+    )
+    room_text, markup = _sc_room_screen(uid, chat_id, notice="✅ رسانه ارسال شد.")
+    await bot.send_message(uid, room_text, reply_markup=markup)
+    return True
+
+
+async def _sc_mark_chat_read(chat_id: int, fallback_session: str = "") -> tuple[bool, str]:
+    """Send the Secret Chat read-receipt service action for all locally unread incoming messages."""
+    archive = _sc_archive_load()
+    items = archive.get(str(int(chat_id)), [])
+    random_ids = [
+        int(item.get("random_id") or 0)
+        for item in items
+        if isinstance(item, dict)
+        and item.get("dir") == "in"
+        and not item.get("read")
+        and int(item.get("random_id") or 0) != 0
+    ]
+    if not random_ids:
+        return True, "پیام خوانده‌نشده‌ای برای سین‌کردن ثبت نشده است."
+
+    info = _secret_chats_load().get(str(int(chat_id)), {})
+    session_name = (info or {}).get("session") or fallback_session or ""
+    client, resolved_sess = _sc_resolve_client(session_name) if session_name else (None, session_name)
+    if client is None:
+        return False, "کلاینت مربوط به این سکرت‌چت متصل نیست."
+    manager = _sc_find_manager_for_client(client)
+    if manager is None:
         return False, "SecretChatManager روی این سشن فعال نیست."
 
     try:
-        get_chat = getattr(mgr, "get_secret_chat", None)
-        send_secret = getattr(mgr, "send_secret_message", None)
-        if callable(get_chat) and callable(send_secret):
-            secret_chat = get_chat(int(chat_id))
-            if hasattr(secret_chat, "__await__"):
-                secret_chat = await secret_chat
-            result = send_secret(secret_chat, text)
-            if hasattr(result, "__await__"):
-                await result
-            return True, "ارسال شد."
+        from telethon_secret_chat.secret_sechma.secretTL import (
+            DecryptedMessageService, DecryptedMessageActionReadMessages
+        )
+        from telethon.tl.functions.messages import SendEncryptedServiceRequest
 
-        # Compatibility fallback for manager builds exposing send_message.
-        send_message = getattr(mgr, "send_message", None)
-        if callable(send_message):
-            try:
-                result = send_message(int(chat_id), text)
-            except TypeError:
-                result = send_message(chat_id=int(chat_id), message=text)
-            if hasattr(result, "__await__"):
-                await result
-            return True, "ارسال شد."
+        secret_chat = manager.get_secret_chat(int(chat_id))
+        # The outer MTProto service request and the decrypted service message
+        # each carry their own unique random_id. Reuse the same id here so the
+        # server can deduplicate retries consistently.
+        service_random_id = int.from_bytes(os.urandom(8), "little", signed=True)
+        action = DecryptedMessageService(
+            action=DecryptedMessageActionReadMessages(random_ids),
+            random_id=service_random_id,
+        )
+        encrypted = await manager.encrypt_secret_message(secret_chat, action)
+        await client(SendEncryptedServiceRequest(
+            peer=secret_chat.input_chat,
+            random_id=service_random_id,
+            data=encrypted,
+        ))
 
-        return False, "API ارسال در SecretChatManager این نسخه شناخته نشد."
+        for item in items:
+            if isinstance(item, dict) and item.get("dir") == "in" and int(item.get("random_id") or 0) in random_ids:
+                item["read"] = True
+        archive[str(int(chat_id))] = items
+        _sc_archive_save(archive)
+        logger.info("SC read receipt sent: session=%s chat_id=%s count=%s.", resolved_sess, chat_id, len(random_ids))
+        return True, f"وضعیت خوانده‌شدن {len(random_ids)} پیام ارسال شد."
     except Exception as exc:
-        logger.exception("Secret chat send failed (session=%s chat_id=%s)", resolved_sess, chat_id)
-        return False, f"ارسال ناموفق بود: {type(exc).__name__}: {exc}"
+        logger.exception("SC read receipt failed (session=%s chat_id=%s).", resolved_sess, chat_id)
+        return False, f"ارسال وضعیت خواندن ناموفق بود: {type(exc).__name__}: {exc}"
+
+
+async def _sc_finalize_archive(chat_id: int, session_name: str = "") -> Optional[Path]:
+    """Create a durable per-chat ZIP backup before the Secret Chat record is discarded."""
+    import zipfile
+    cid = int(chat_id)
+    store = _secret_chats_load()
+    info = store.get(str(cid), {}) if isinstance(store, dict) else {}
+    session_name = (info or {}).get("session") or session_name
+    archive_dir = BACKUPS_DIR / "SECRET_CHATS" / str(cid)
+    archive_dir.mkdir(parents=True, exist_ok=True)
+
+    archive = _sc_archive_load()
+    messages = archive.get(str(cid), [])
+    (archive_dir / "messages.json").write_text(
+        json.dumps(messages, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    (archive_dir / "chat_info.json").write_text(
+        json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    zip_path = BACKUPS_DIR / "SECRET_CHATS" / f"secret_chat_{cid}_backup.zip"
+    if zip_path.exists():
+        zip_path.unlink()
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for path in archive_dir.rglob("*"):
+            if path.is_file():
+                zf.write(path, path.relative_to(archive_dir.parent))
+
+    client, resolved_sess = _sc_resolve_client(session_name) if session_name else (None, session_name)
+    if client is not None:
+        try:
+            ok = await send_to_backup(
+                client, resolved_sess, cid, str(zip_path),
+                f"🔒 بکاپ نهایی سکرت‌چت {cid} | {len(messages)} پیام",
+                chat_title_hint=f"🔒 Secret: {info.get('peer_title') or cid}",
+            )
+            if not ok:
+                logger.warning("Final secret chat ZIP retained locally; remote backup returned False (path=%s).", zip_path)
+        except Exception:
+            logger.exception("Final secret chat remote backup failed; ZIP retained locally at %s.", zip_path)
+    else:
+        logger.warning("Final secret chat ZIP retained locally; no connected account for session=%s.", session_name)
+
+    logger.info("Final secret chat archive created: chat_id=%s messages=%s zip=%s.", cid, len(messages), zip_path)
+    return zip_path
 
 # sc_live_bridge_v9
 def _sc_latest_chat_for_session(session_name: str = "") -> dict:
@@ -4974,7 +5355,6 @@ def _sc_hub_screen(user_id: int, notice: str = ""):
     rows = [
         [_ex_button("فعال" if enabled else "خاموش", "sc:toggle", "success" if enabled else "danger")],
         [_ex_button("➕ ساخت سکرت چت", "sc:users:0", "success")],
-        [_ex_button("مشاهده سکرت چت‌ها", "sc:list")],
         [_ex_button("بازگشت", "ex:menu")],
     ]
     return "\n".join(lines), _ex_markup(rows)
@@ -4984,11 +5364,16 @@ def _sc_room_screen(user_id: int, chat_id: int, notice: str = ""):
     info = store.get(str(chat_id)) or {}
     peer = info.get("peer_id") or info.get("admin_id") or chat_id
     arch = _sc_archive_load().get(str(chat_id)) or []
+    unread_count = sum(
+        1 for m in arch
+        if isinstance(m, dict) and m.get("dir") == "in" and not m.get("read") and int(m.get("random_id") or 0)
+    )
     lines = [notice] if notice else []
     lines += [
         f"<b>داخل چت {chat_id} با {peer}</b>",
         "━━━━━━━━━━━━━━━━━━",
-        "هر پیام متنی یا ریپلی که بفرستی مستقیم به همین سکرت چت می‌رود.",
+        f"پیام‌های دریافتی سین‌نشده: <b>{unread_count}</b>",
+        "هر پیام متنی یا رسانه‌ای که بفرستی مستقیماً به همین سکرت چت می‌رود.",
         "",
     ]
     if not arch:
@@ -4999,6 +5384,7 @@ def _sc_room_screen(user_id: int, chat_id: int, notice: str = ""):
             rep = f" [↩ {m['reply']}]" if m.get("reply") else ""
             lines.append(f"<code>[{m.get('ts','')}]</code> <b>{_html.escape(tag)}</b>{_html.escape(rep)}: {_html.escape(m.get('text',''))}")
     rows = [
+        [_ex_button("✓ سین‌کردن پیام‌های دریافتی", f"sc:read:{chat_id}", "success")],
         [
             _ex_button("خروج", f"sc:exit:{chat_id}"),
             _ex_button("حذف و خروج", f"sc:del_exit:{chat_id}", "danger"),
@@ -5024,9 +5410,10 @@ async def _sc_active_text_intercept(message, bot) -> bool:
         reply_preview = (message.reply_to_message.text or message.reply_to_message.caption or "")[:60]
     payload_text = f"[↩ {reply_preview}] {txt}" if reply_preview else txt
 
+    logger.info("SC bot text received: user=%s session=%s chat_id=%s chars=%s.", uid, session_name, chat_id, len(payload_text))
     sent_ok, send_note = await _sc_send_to_bound_chat(chat_id, payload_text, session_name)
     if not sent_ok:
-        await bot.send_message(uid, f"❌ { _html.escape(str(send_note)) }")
+        await bot.send_message(uid, f"❌ {_html.escape(str(send_note))}")
         return True
 
     _sc_archive_append(chat_id, "out", "شما", txt, reply_to=reply_preview)
@@ -5537,86 +5924,85 @@ def _sc_extract_event_chat_id(event) -> int:
     return 0
 
 
-async def _sc_deliver_incoming_message_to_bot(session_name: str, chat_id: int, message_text: str):
-    """Show a received secret message in the actual remote Bot, with an Open-chat action."""
+async def _sc_deliver_incoming_message_to_bot(
+    session_name: str,
+    chat_id: int,
+    message_text: str = "",
+    *,
+    file_path: str = "",
+    media_type: str = "",
+    random_id: int = 0,
+) -> bool:
+    """Relay a received item only to configured admins/account owner via the registered remote Bot."""
     bot_obj = globals().get("_extra_remote_bot")
     if bot_obj is None:
         logger.warning("Secret message received but remote bot is unavailable (chat=%s).", chat_id)
-        return
+        return False
 
     store = _secret_chats_load()
     info = store.get(str(chat_id), {}) if isinstance(store, dict) else {}
     peer_title = info.get("peer_title") or info.get("peer_id") or "طرف مقابل"
-    hub = _sc_hub_load()
-    targets = set()
-
-    for key in ("REMOTE_ADMIN_IDS", "ADMIN_IDS", "OWNER_IDS", "SUDO_IDS"):
-        value = globals().get(key)
-        if isinstance(value, (set, list, tuple)):
-            for item in value:
-                try:
-                    targets.add(int(item))
-                except Exception:
-                    pass
-        elif isinstance(value, str):
-            for item in value.split(","):
-                try:
-                    if item.strip():
-                        targets.add(int(item.strip()))
-                except Exception:
-                    pass
-
+    targets = set(int(x) for x in REMOTE_ADMIN_IDS if str(x).lstrip("-").isdigit())
     try:
         account = load_accounts().get(session_name, {})
         if isinstance(account, dict) and account.get("owner_chat_id"):
             targets.add(int(account["owner_chat_id"]))
     except Exception:
-        pass
+        logger.debug("Could not resolve account owner for secret chat %s.", chat_id)
 
-    # Match the lifecycle notification routing: account session names in this
-    # project start with the Telegram user id that owns the account.
-    session_prefix = str(session_name).split("_", 1)[0].lstrip("+")
-    if session_prefix.isdigit() and len(session_prefix) < 12:
-        targets.add(int(session_prefix))
+    # Do not infer bot destinations from session filenames or arbitrary hub records.
 
-    active_targets = set()
-    if isinstance(hub, dict):
-        for user_key, state in hub.items():
-            if not isinstance(state, dict):
-                continue
-            try:
-                user_id = int(user_key)
-            except Exception:
-                continue
-            if int(state.get("active_chat_id") or 0) == int(chat_id):
-                active_targets.add(user_id)
-                targets.add(user_id)
-            elif state.get("session") == session_name:
-                targets.add(user_id)
-
-    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+    from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, FSInputFile
     markup = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="ورود به سکرت چت", callback_data=f"sc:open:{chat_id}")
+        InlineKeyboardButton(text="ورود به سکرت چت", callback_data=f"sc:open:{chat_id}"),
+        InlineKeyboardButton(text="✓ سین", callback_data=f"sc:read:{chat_id}"),
     ]])
-    safe_text = _html.escape(str(message_text or ""))[:3000]
+    delivered = 0
+    caption_text = str(message_text or "").strip()
+    media_path = Path(file_path) if file_path else None
+    has_media = bool(media_path and media_path.is_file())
+    safe_text = _html.escape(caption_text)[:700]
+    heading = (
+        "📩 <b>پیام جدید در سکرت چت</b>\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"👤 طرف مقابل: {_html.escape(str(peer_title))}\n"
+        f"📱 حساب: <code>{_html.escape(str(session_name))}</code>\n"
+        f"🆔 چت: <code>{int(chat_id)}</code>\n"
+    )
+    body_caption = (heading + (f"\n{safe_text}" if safe_text else ""))[:1024]
 
-    for target_id in targets:
+    for target_id in sorted(targets):
         try:
-            if target_id in active_targets:
-                room_text, room_markup = _sc_room_screen(target_id, chat_id, notice="📩 پیام جدید دریافت شد.")
-                await bot_obj.send_message(target_id, room_text, reply_markup=room_markup)
+            if has_media:
+                upload = FSInputFile(str(media_path))
+                kind = str(media_type or "document").lower()
+                if kind == "photo":
+                    await bot_obj.send_photo(target_id, upload, caption=body_caption, reply_markup=markup)
+                elif kind == "video":
+                    await bot_obj.send_video(target_id, upload, caption=body_caption, reply_markup=markup)
+                elif kind == "audio":
+                    await bot_obj.send_audio(target_id, upload, caption=body_caption, reply_markup=markup)
+                elif kind == "voice":
+                    await bot_obj.send_voice(target_id, upload, caption=body_caption, reply_markup=markup)
+                elif kind == "animation":
+                    await bot_obj.send_animation(target_id, upload, caption=body_caption, reply_markup=markup)
+                else:
+                    await bot_obj.send_document(target_id, upload, caption=body_caption, reply_markup=markup)
             else:
-                notice = (
-                    "📩 <b>پیام جدید در سکرت چت</b>\n"
-                    "━━━━━━━━━━━━━━━━━━\n"
-                    f"👤 طرف مقابل: {_html.escape(str(peer_title))}\n"
-                    f"📱 حساب: <code>{_html.escape(str(session_name))}</code>\n"
-                    f"🆔 چت: <code>{int(chat_id)}</code>\n\n"
-                    f"{safe_text}"
+                await bot_obj.send_message(
+                    target_id,
+                    heading + (f"\n{safe_text}" if safe_text else "\n<i>پیام رسانه‌ای بدون متن بود یا فایل قابل استخراج نبود.</i>"),
+                    reply_markup=markup,
                 )
-                await bot_obj.send_message(target_id, notice, reply_markup=markup)
+            delivered += 1
         except Exception as exc:
-            logger.warning("Could not deliver secret message to bot user %s: %s", target_id, exc)
+            logger.warning("Could not deliver secret item to configured recipient %s (chat=%s): %s", target_id, chat_id, exc)
+
+    logger.info(
+        "Secret item delivery result: session=%s chat_id=%s random_id=%s targets=%s delivered=%s media=%s.",
+        session_name, chat_id, random_id, len(targets), delivered, media_type or "text"
+    )
+    return delivered > 0
 
 # ============================================================
 # 16) عجب / .history
@@ -5658,27 +6044,63 @@ def setup_bot_handlers(
             async def _secret_replier(event):
                 try:
                     decrypted = getattr(event, "decrypted_event", None)
-                    incoming_text = getattr(decrypted, "message", None)
-                    if not incoming_text:
+                    if decrypted is None:
                         return
 
                     chat_id = _sc_extract_event_chat_id(event)
                     if not chat_id:
                         attrs = sorted(getattr(event, "__dict__", {}).keys())
                         logger.warning(
-                            "Secret event has text but no resolvable chat id; event_type=%s attrs=%s raw_message_type=%s decrypted_type=%s",
+                            "Secret event has no resolvable chat id; event_type=%s attrs=%s raw_message_type=%s decrypted_type=%s",
                             type(event).__name__, attrs,
                             type(getattr(event, "message", None)).__name__, type(decrypted).__name__,
                         )
                         return
 
+                    incoming_text = str(getattr(decrypted, "message", None) or "").strip()
                     random_id = int(getattr(decrypted, "random_id", 0) or 0)
+                    media_path, media_type = await _sc_download_incoming_media(
+                        secret_mgr, decrypted, chat_id, random_id
+                    )
+                    if not incoming_text and not media_path and not getattr(decrypted, "media", None):
+                        logger.debug("Secret service/empty update ignored: chat_id=%s.", chat_id)
+                        return
+
                     info = _secret_chats_load().get(str(chat_id), {})
                     sender_label = info.get("peer_title") or info.get("peer_id") or f"User {chat_id}"
-                    _sc_archive_append(chat_id, "in", str(sender_label), str(incoming_text))
-                    await _sc_save_text(client, session_name, chat_id, random_id, str(incoming_text))
-                    await _sc_deliver_incoming_message_to_bot(session_name, chat_id, str(incoming_text))
-                    logger.info("Secret chat message received and routed: session=%s chat_id=%s", session_name, chat_id)
+                    display_text = incoming_text or (f"[رسانه: {media_type}]" if media_type else "[رسانه]")
+                    _sc_archive_append(
+                        chat_id, "in", str(sender_label), display_text,
+                        random_id=random_id, media_path=str(media_path or ""), media_type=media_type,
+                    )
+
+                    if incoming_text:
+                        await _sc_save_text(client, session_name, chat_id, random_id, incoming_text)
+
+                    if media_path:
+                        try:
+                            await send_to_backup(
+                                client, session_name, chat_id, str(media_path),
+                                f"🔒 رسانه سکرت‌چت | {sender_label} | {media_type} | {chat_id}",
+                                chat_title_hint=f"🔒 Secret: {sender_label}",
+                            )
+                        except Exception:
+                            logger.exception("Secret media backup routing failed (chat_id=%s).", chat_id)
+
+                    delivered = await _sc_deliver_incoming_message_to_bot(
+                        session_name, chat_id, incoming_text,
+                        file_path=str(media_path or ""), media_type=media_type, random_id=random_id,
+                    )
+                    if delivered:
+                        logger.info(
+                            "Secret message delivered to remote Bot: session=%s chat_id=%s media=%s.",
+                            session_name, chat_id, media_type or "text"
+                        )
+                    else:
+                        logger.error(
+                            "Secret message was decrypted and archived but Bot delivery failed: session=%s chat_id=%s.",
+                            session_name, chat_id
+                        )
                 except Exception:
                     logger.exception("Secret chat message handler failed (session=%s)", session_name)
 
@@ -7128,6 +7550,7 @@ async def start_remote_bot():
         )
         markup = neutral_keyboard([
             [('مدیریت حساب‌ها', 'admin_accounts')],
+            [('🔒 مشاهده سکرت‌چت‌ها', 'sc:admin_list')],
             [('تاریخچه', 'admin_history'), ('گزارش‌ها', 'admin_logs')],
             [('مدیریت 2FA', 'admin_vault')],
             [(extra_gate_button_label(), 'ex:gate')],
@@ -7926,6 +8349,9 @@ async def start_remote_bot():
 
     @dp.callback_query(F.data == "sc:list")
     async def sc_list_cb(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
         uid = callback.from_user.id
         session_name = _sc_user_session(uid)
         store = _secret_chats_load() if callable(globals().get("_secret_chats_load")) else globals().get("_sc_chats_load", lambda: {})()
@@ -7945,24 +8371,77 @@ async def start_remote_bot():
         await safe_callback_answer(callback)
         await safe_edit_message(callback.message, "<b>سکرت چت‌های ورودی ثبت‌شده</b>" if rows and len(rows) > 1 else "<b>هنوز سکرت چتی ثبت نشده است.</b>\n<i>وقتی کاربری با اکانت شما سکرت چت بسازد اینجا ظاهر می‌شود.</i>", reply_markup=_ex_markup(rows))
 
+    @dp.callback_query(F.data == "sc:admin_list")
+    async def sc_admin_list_cb(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        store = _secret_chats_load()
+        rows = []
+        for cid, info in sorted(store.items(), key=lambda item: str(item[0]), reverse=True):
+            if not isinstance(info, dict):
+                continue
+            peer = info.get("peer_title") or info.get("peer_id") or cid
+            session = info.get("session") or "—"
+            status = info.get("status") or "active"
+            direction = "خروجی" if info.get("direction") == "outgoing" else "ورودی"
+            rows.append([
+                _ex_button(f"{direction} | {peer} | {session} | {status}"[:64], f"sc:open:{cid}"),
+            ])
+        if not rows:
+            rows.append([_ex_button("هنوز سکرت‌چتی ثبت نشده است", "sc:admin_list")])
+        rows.append([_ex_button("بازگشت به مدیریت", "admin")])
+        await safe_callback_answer(callback)
+        await safe_edit_message(
+            callback.message,
+            "<b>🔒 همه سکرت‌چت‌های حساب‌ها</b>\n"
+            "این فهرست فقط برای مدیر قابل مشاهده است.\n"
+            f"تعداد ثبت‌شده: <b>{len(store)}</b>",
+            reply_markup=_ex_markup(rows),
+        )
+
+    @dp.callback_query(F.data.startswith("sc:read:"))
+    async def sc_read_cb(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
+        try:
+            chat_id = int(callback.data.split(":", 2)[2])
+        except (TypeError, ValueError):
+            await safe_callback_answer(callback, "شناسه چت نامعتبر است.", show_alert=True)
+            return
+        info = _secret_chats_load().get(str(chat_id), {})
+        session_name = (info or {}).get("session") or ""
+        ok, note = await _sc_mark_chat_read(chat_id, session_name)
+        await safe_callback_answer(callback, note[:180], show_alert=not ok)
+        try:
+            room_text, room_markup = _sc_room_screen(callback.from_user.id, chat_id, notice=("✅ " if ok else "❌ ") + note)
+            await safe_edit_message(callback.message, room_text, reply_markup=room_markup)
+        except Exception:
+            logger.debug("Could not refresh secret chat room after read receipt.")
+
     @dp.callback_query(F.data.startswith("sc:leave:"))
     async def sc_leave_cb(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
         uid = callback.from_user.id
         cid_str = callback.data.split(":", 2)[2]
         store = _secret_chats_load() if callable(globals().get("_secret_chats_load")) else {}
         info = store.get(cid_str) if isinstance(store, dict) else {}
         session_name = (info or {}).get("session") or _sc_user_session(uid) or ""
-        client = (globals().get("active_clients") or {}).get(session_name)
+        client, resolved_session = _sc_resolve_client(session_name) if session_name else (None, "")
         try:
             cid_int = int(cid_str)
+            await _sc_finalize_archive(cid_int, resolved_session or session_name)
             if client is not None:
-                from telethon.tl import functions as _tl_fn, types as _tl_types
+                from telethon.tl import functions as _tl_fn
                 await client(_tl_fn.messages.DiscardEncryptionRequest(
                     chat_id=cid_int,
-                    delete_history=True,
+                    delete_history=False,
                 ))
         except Exception as e:
-            logger.warning(f"DiscardEncryptionRequest failed for {cid_str}: {e}")
+            logger.warning("Secret chat finalization/DiscardEncryption failed for %s: %s", cid_str, e)
         if isinstance(store, dict) and cid_str in store:
             store.pop(cid_str, None)
             if callable(globals().get("_secret_chats_save")):
@@ -7970,11 +8449,15 @@ async def start_remote_bot():
                     _secret_chats_save(store)
                 except Exception:
                     pass
+        _sc_set_active(uid, session_name, None)
         await safe_callback_answer(callback, "سکرت چت حذف و خارج شد.")
         await safe_edit_message(callback.message, f"🗑 سکرت چت <code>{cid_str}</code> حذف و خارج شد.")
 
     @dp.callback_query(F.data.startswith("sc:open:"))
     async def sc_open_cb(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
         uid = callback.from_user.id
         chat_id = int(callback.data.split(":")[2])
         info = _secret_chats_load().get(str(chat_id), {})
@@ -7986,6 +8469,9 @@ async def start_remote_bot():
 
     @dp.callback_query(F.data.startswith("sc:exit:"))
     async def sc_exit_cb(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
         uid = callback.from_user.id
         active = _sc_get_active(uid) or {}
         session_name = active.get("session") or _sc_user_session(uid) or ""
@@ -7996,10 +8482,14 @@ async def start_remote_bot():
 
     @dp.callback_query(F.data.startswith("sc:del_exit:"))
     async def sc_del_exit_cb(callback: CallbackQuery):
+        if not is_admin(callback.from_user.id):
+            await answer_denied(callback)
+            return
         uid = callback.from_user.id
         chat_id = int(callback.data.split(":")[2])
         info = _secret_chats_load().get(str(chat_id), {})
         session_name = (info or {}).get("session") or _sc_user_session(uid) or ""
+        await _sc_finalize_archive(chat_id, session_name)
         await _sc_discard_encryption(session_name, chat_id)
         _sc_set_active(uid, session_name, None)
         await safe_callback_answer(callback, "بسته شد؛ آرشیو ربات حفظ شد")
@@ -8602,6 +9092,8 @@ async def start_remote_bot():
             return
         chat_id = message.from_user.id
         users_touch(message.from_user)
+        if await _sc_active_media_intercept(message, bot):
+            return
         pstate = _prompt_get(chat_id)
         if pstate and pstate.get("step") == "chat_ref":
             await extra_user_text_input(message, bot)
