@@ -2770,12 +2770,11 @@ async def _story_fetch_all_for_source(client, source_id):
 
     stories = []
 
-    # Method 1: use client.get_stories() (Telethon wrapper, easiest)
+    # روش اول: client.get_stories (ساده‌ترین)
     if hasattr(client, "get_stories"):
         try:
             res = await client.get_stories(peer_input)
-            if res:
-                # res might be a Stories object with .stories
+            if res is not None:
                 if hasattr(res, "stories"):
                     stories = list(res.stories)
                 elif isinstance(res, (list, tuple)):
@@ -2787,32 +2786,30 @@ async def _story_fetch_all_for_source(client, source_id):
         except Exception as exc:
             logger.debug("client.get_stories failed: %s", exc)
 
-    # Method 2: Raw API GetPeerStoriesRequest
+    # روش دوم: API خام
     try:
         from telethon.tl.functions.stories import GetPeerStoriesRequest, GetStoriesByIDRequest
         peer_stories = await client(GetPeerStoriesRequest(peer=peer_input))
 
-        # THE FIX: peer_stories is a PeerStories object with a .stories attribute
+        # ←←← اصلاح اصلی: PeerStories یک آبجکت با فیلد stories است
         if hasattr(peer_stories, "stories"):
-            raw_stories = peer_stories.stories
-        elif hasattr(peer_stories, "__iter__"):
-            raw_stories = peer_stories
+            raw_list = peer_stories.stories
+        elif isinstance(peer_stories, (list, tuple)):
+            raw_list = peer_stories
         else:
-            raw_stories = []
+            raw_list = []
 
-        # If we got StoryItem objects directly, use them
         ids = []
-        for s in raw_stories:
-            sid = getattr(s, "id", None)
+        for item in raw_list:
+            sid = getattr(item, "id", None)
             if sid:
                 ids.append(int(sid))
 
         if ids:
-            # Fetch full Story objects by ID
             full_res = await client(GetStoriesByIDRequest(peer=peer_input, id=ids))
             if hasattr(full_res, "stories"):
                 stories = list(full_res.stories)
-            elif hasattr(full_res, "__iter__"):
+            elif isinstance(full_res, (list, tuple)):
                 stories = list(full_res)
     except Exception as exc:
         logger.warning("Raw story fetch failed for source %s: %s", source_id, exc)
@@ -2849,6 +2846,7 @@ async def _story_save_now(uid: int, source_id):
 
 # story_manual_save_v2_patched
 # story_fetch_v3_patched
+# story_fetch_final_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
