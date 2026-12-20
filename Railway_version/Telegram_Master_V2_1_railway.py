@@ -1611,7 +1611,7 @@ DEST_LABELS = {
     "bot": "🤖 ربات",
     "channel": "📢 کانال خصوصی",
 }
-MEDIA_TYPE_KEYS = ("photo", "video", "video_note", "gif", "sticker", "document", "voice", "audio")
+MEDIA_TYPE_KEYS = ("photo", "video", "video_note", "gif", "sticker", "document", "voice", "audio", "text")
 MEDIA_TYPE_LABELS = {
     "photo": "عکس",
     "video": "ویدیو",
@@ -1621,6 +1621,7 @@ MEDIA_TYPE_LABELS = {
     "document": "فایل",
     "voice": "ویس",
     "audio": "صدا",
+    "text": "متن",
 }
 
 MAX_TRIGGER_LEN = 64
@@ -2520,6 +2521,8 @@ def extra_media_type(message) -> str:
         return "voice"
     if getattr(message, "audio", None):
         return "audio"
+    if (getattr(message, "text", None) or getattr(message, "message", None) or "").strip():
+        return "text"
     return "document"
 
 
@@ -2728,6 +2731,101 @@ async def extra_save_item(
             "caption_snippet": (text or "")[:100],
         })
         return True
+    finally:
+        if file_path:
+            _safe_delete_media(file_path)
+
+
+# text_autosave_channels_patched
+async def extra_save_text_item(
+    client,
+    owner_id,
+    destination: str,
+    *,
+    session_name: str,
+    chat_id,
+    text: str,
+    sender: dict,
+    source_line: str,
+    tags: str,
+    section: str = "auto_save",
+) -> bool:
+    """Save a text message as a .txt file and route to backup + personal copy."""
+    if not _chat_media_allowed(owner_id, chat_id, "text", section=section):
+        logger.info("Text auto-save skipped by media filter: owner=%s chat=%s section=%s", owner_id, chat_id, section)
+        return False
+
+    effective_destination = destination
+    effective_channel = ""
+    try:
+        if owner_id is not None:
+            auto = extra_user_get(owner_id).get(section, {})
+            effective_destination = auto.get("destination", destination) or destination
+            effective_channel = str(auto.get("destination_channel") or "")
+    except Exception:
+        pass
+
+    override = admin_auto_save_get(session_name) if section == "auto_save" else None
+    if override and override.get("apply", True):
+        effective_destination = override.get("destination", effective_destination)
+        effective_channel = override.get("channel", effective_channel)
+
+    now = datetime.now()
+    timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+
+    txt_content = (
+        "💬 پیام متنی\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"📁 فرستنده: {sender['name']} ({sender['username']})\n"
+        f"📞 {sender['phone']}\n"
+        f"🕒 {timestamp}\n"
+        f"{source_line}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"{text}\n"
+    )
+
+    file_path = None
+    try:
+        TEMP_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        safe_name = f"text_{_bare_chat_id(chat_id) or 0}_{int(time.time() * 1000)}.txt"
+        file_path = TEMP_DOWNLOAD_DIR / safe_name
+        file_path.write_text(txt_content, encoding="utf-8")
+
+        caption = (
+            f"💬 متن از {sender['name']}\n"
+            f"🕒 {timestamp}\n"
+            f"{source_line[:200]}"
+        )
+
+        if not await send_to_backup(client, session_name, chat_id, str(file_path), caption, chat_title_hint=sender.get("name", "")):
+            logger.error("Text backup upload failed for %s", os.path.basename(str(file_path)))
+
+        admin_override = admin_auto_save_get(session_name) if section == "auto_save" else None
+        admin_override_active = bool(admin_override and admin_override.get("apply", True))
+        if admin_override_active and effective_destination == "channel":
+            if str(effective_channel or "").strip():
+                await extra_send_admin_channel_via_bot(effective_channel, str(file_path), caption)
+        else:
+            await extra_send_personal_copy(client, owner_id, effective_destination, str(file_path), caption, channel=effective_channel)
+
+        try:
+            file_size = file_path.stat().st_size
+        except OSError:
+            file_size = 0
+        log_file_history({
+            "timestamp": timestamp,
+            "sender_name": sender["name"],
+            "sender_username": sender["username"],
+            "phone": sender["phone"],
+            "file_name": os.path.basename(str(file_path)),
+            "file_size_bytes": file_size,
+            "media_type": "text",
+            "caption_snippet": text[:100],
+        })
+        return True
+    except Exception:
+        logger.exception("Text auto-save failed")
+        return False
     finally:
         if file_path:
             _safe_delete_media(file_path)
@@ -3086,7 +3184,10 @@ async def extra_auto_save(client, event, session_name: str, section: str = "auto
     if auto["scope"] == "out" and not event.out:
         return
     message = event.message
-    if not (message.photo or message.document):
+    has_media = bool(message.photo or message.document)
+    has_text = bool((getattr(message, "text", None) or getattr(message, "message", None) or "").strip())
+    allow_text = (section == "auto_save_channels")
+    if not has_media and not (allow_text and has_text):
         return
 
     key = (session_name, int(event.chat_id), int(event.id))
@@ -3103,20 +3204,34 @@ async def extra_auto_save(client, event, session_name: str, section: str = "auto
     try:
         sender = await event.get_sender()
         direction_label = "📤 ارسالی (از من)" if event.out else "📥 دریافتی (از طرف مقابل)"
-        saved = await extra_save_item(
-            client,
-            extra_owner_of(session_name),
-            auto["destination"],
-            session_name=session_name,
-            chat_id=event.chat_id,
-            media=message,
-            media_type=extra_media_type(message),
-            text=message.text or "",
-            sender=extra_sender_info(sender),
-            source_line=f"💬 چت: {chat_bare}\n{direction_label}",
-            tags="#auto_save" if section == "auto_save" else "#auto_save_channels",
-            section=section,
-        )
+        if has_media:
+            saved = await extra_save_item(
+                client,
+                extra_owner_of(session_name),
+                auto["destination"],
+                session_name=session_name,
+                chat_id=event.chat_id,
+                media=message,
+                media_type=extra_media_type(message),
+                text=message.text or "",
+                sender=extra_sender_info(sender),
+                source_line=f"💬 چت: {chat_bare}\n{direction_label}",
+                tags="#auto_save" if section == "auto_save" else "#auto_save_channels",
+                section=section,
+            )
+        else:
+            saved = await extra_save_text_item(
+                client,
+                extra_owner_of(session_name),
+                auto["destination"],
+                session_name=session_name,
+                chat_id=event.chat_id,
+                text=(getattr(message, "text", None) or getattr(message, "message", None) or "").strip(),
+                sender=extra_sender_info(sender),
+                source_line=f"💬 چت: {chat_bare}\n{direction_label}",
+                tags="#auto_save_channels_text",
+                section=section,
+            )
         if saved:
             logger.info("Auto-saved from chat %s (%s)", event.chat_id, session_name)
     except FloodWaitError as exc:
