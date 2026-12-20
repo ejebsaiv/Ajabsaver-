@@ -2763,56 +2763,41 @@ async def _story_resolve_source_peer(client, source_id):
 
 
 async def _story_fetch_all_for_source(client, source_id):
-    """Fetch all active stories for a source id. Returns (peer_input, stories list)."""
+    """Fetch active stories for a specific source, using GetAllStoriesRequest (robust)."""
+    # 先解析来源为 peer_input
     peer_input = await _story_resolve_source_peer(client, source_id)
     if peer_input is None:
         return None, []
 
     stories = []
 
-    # روش اول: client.get_stories (ساده‌ترین)
-    if hasattr(client, "get_stories"):
-        try:
-            res = await client.get_stories(peer_input)
-            if res is not None:
-                if hasattr(res, "stories"):
-                    stories = list(res.stories)
-                elif isinstance(res, (list, tuple)):
-                    stories = list(res)
-                elif hasattr(res, "__iter__"):
-                    stories = list(res)
-            if stories:
-                return peer_input, stories
-        except Exception as exc:
-            logger.debug("client.get_stories failed: %s", exc)
-
-    # روش دوم: API خام
+    # 方法1：使用 GetAllStoriesRequest（你终端代码已验证）
     try:
-        from telethon.tl.functions.stories import GetPeerStoriesRequest, GetStoriesByIDRequest
-        peer_stories = await client(GetPeerStoriesRequest(peer=peer_input))
-
-        # ←←← اصلاح اصلی: PeerStories یک آبجکت با فیلد stories است
-        if hasattr(peer_stories, "stories"):
-            raw_list = peer_stories.stories
-        elif isinstance(peer_stories, (list, tuple)):
-            raw_list = peer_stories
-        else:
-            raw_list = []
-
-        ids = []
-        for item in raw_list:
-            sid = getattr(item, "id", None)
-            if sid:
-                ids.append(int(sid))
-
-        if ids:
-            full_res = await client(GetStoriesByIDRequest(peer=peer_input, id=ids))
-            if hasattr(full_res, "stories"):
-                stories = list(full_res.stories)
-            elif isinstance(full_res, (list, tuple)):
-                stories = list(full_res)
+        from telethon.tl.functions.stories import GetAllStoriesRequest
+        all_stories = await client(GetAllStoriesRequest())
+        if all_stories and hasattr(all_stories, "peer_stories"):
+            for peer_story in all_stories.peer_stories:
+                # 比较 peer id
+                peer_id = getattr(peer_story.peer, "user_id", None) or getattr(peer_story.peer, "channel_id", None)
+                if peer_id and int(peer_id) == int(_bare_chat_id(source_id)):
+                    # 关键：peer_story.stories 才是 StoryItem 列表
+                    if hasattr(peer_story, "stories"):
+                        stories = list(peer_story.stories)
+                    break
     except Exception as exc:
-        logger.warning("Raw story fetch failed for source %s: %s", source_id, exc)
+        logger.warning("GetAllStoriesRequest failed for source %s: %s", source_id, exc)
+
+    # 方法2：备用，使用 GetPeerStoriesRequest 并正确提取 .stories
+    if not stories:
+        try:
+            from telethon.tl.functions.stories import GetPeerStoriesRequest
+            peer_stories = await client(GetPeerStoriesRequest(peer=peer_input))
+            if hasattr(peer_stories, "stories"):
+                stories = list(peer_stories.stories)
+            elif hasattr(peer_stories, "__iter__"):
+                stories = list(peer_stories)
+        except Exception as exc:
+            logger.debug("GetPeerStoriesRequest fallback failed: %s", exc)
 
     return peer_input, stories
 
@@ -2847,6 +2832,7 @@ async def _story_save_now(uid: int, source_id):
 # story_manual_save_v2_patched
 # story_fetch_v3_patched
 # story_fetch_final_patched
+# story_fetch_and_buttons_final_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -8939,6 +8925,90 @@ async def start_remote_bot():
 
     # sc_user_picker_patched
     @dp.message(F.chat_shared)
+    async def chat_shared_picker_cb(message: Message):
+        from aiogram.types import ReplyKeyboardRemove
+        uid = int(message.from_user.id) if message.from_user else 0
+        pstate = _prompt_get(uid)
+
+        if pstate and pstate.get("step") == "story_manual_any":
+            shared = message.chat_shared
+            cid = getattr(shared, "chat_id", None)
+            if not cid:
+                await message.answer("⚠ شناسه دریافت نشد.", reply_markup=_ex_cancel_markup())
+                return
+            try:
+                await message.answer("⏳ در حال دریافت استوری‌ها…")
+            except Exception:
+                pass
+            status, saved = await _story_save_now_any(uid, int(cid))
+            _prompt_state.pop(uid, None)
+            try:
+                await message.answer("✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+            except Exception:
+                pass
+            if status == "ok":
+                msg = f"✅ {saved} استوری ذخیره شد."
+            elif status == "empty":
+                msg = "ℹ استوری فعالی برای این منبع پیدا نشد."
+            elif status == "not_found":
+                msg = "⚠ منبع پیدا نشد یا دسترسی نیست."
+            elif status == "no_client":
+                msg = "⚠ حساب متصل نیست."
+            else:
+                msg = f"⚠ خطا: {status}"
+            text, markup = _ex_stories_screen(uid, msg)
+            await bot.send_message(uid, text, reply_markup=markup)
+            return
+
+        if pstate and pstate.get("step") == "story_add_any":
+            shared = message.chat_shared
+            cid = getattr(shared, "chat_id", None)
+            title = getattr(shared, "title", None) or (str(cid) if cid else "")
+            req_id = getattr(shared, "request_id", 0)
+            kind = "channel" if req_id == 3 else "group"
+            if not cid:
+                await message.answer("⚠ شناسه دریافت نشد.", reply_markup=_ex_cancel_markup())
+                return
+            status, label = await _extra_add_story_source(uid, int(cid), str(title), kind)
+            _prompt_state.pop(uid, None)
+            try:
+                await message.answer("✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+            except Exception:
+                pass
+            if status not in ("ok", "exists"):
+                await bot.send_message(uid, f"⚠ {CHAT_ERROR_TEXT.get(status, 'خطا')}")
+                text, markup = _ex_stories_screen(uid)
+            else:
+                notice = f"✅ اضافه شد: <code>{_html.escape(label)}</code>" if status == "ok" else f"ℹ {CHAT_ERROR_TEXT.get('exists', 'از قبل ثبت شده')}"
+                text, markup = _ex_stories_screen(uid, notice)
+            await bot.send_message(uid, text, reply_markup=markup)
+            return
+
+        if pstate and pstate.get("step") == "chat_ref_ch":
+            shared = message.chat_shared
+            cid = getattr(shared, "chat_id", None)
+            title = getattr(shared, "title", None) or (str(cid) if cid else "")
+            if not cid:
+                await message.answer("⚠ شناسه گروه/کانال دریافت نشد.", reply_markup=_ex_cancel_markup())
+                return
+            status, label = await extra_add_forwarded_chat_channel(uid, int(cid), str(title))
+            _prompt_state.pop(uid, None)
+            try:
+                await message.answer("✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+            except Exception:
+                pass
+            if status not in ("ok", "exists"):
+                await bot.send_message(uid, f"⚠ {CHAT_ERROR_TEXT.get(status, 'خطا')}")
+                text, markup = _ex_channels_screen(uid)
+            else:
+                notice = f"✅ اضافه شد: <code>{_html.escape(label)}</code>" if status == "ok" else f"ℹ {CHAT_ERROR_TEXT.get('exists', 'از قبل ثبت شده')}"
+                text, markup = _ex_channels_screen(uid, notice)
+            await bot.send_message(uid, text, reply_markup=markup)
+            return
+
+        await message.answer("ℹ این دکمه فقط هنگام افزودن گروه/کانال یا منبع استوری کاربرد دارد.", reply_markup=ReplyKeyboardRemove())
+
+
     async def chat_shared_picker_cb(message: Message):
         from aiogram.types import ReplyKeyboardRemove
         uid = int(message.from_user.id) if message.from_user else 0
