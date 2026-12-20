@@ -2120,7 +2120,7 @@ def _chat_add_users_keyboard():
         request_username=True,
     )
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="👤 انتخاب کاربر از مخاطبین", request_users=req)]],
+        keyboard=[[KeyboardButton(text="👤 انتخاب کاربر ", request_users=req)]],
         resize_keyboard=True,
         one_time_keyboard=True,
     )
