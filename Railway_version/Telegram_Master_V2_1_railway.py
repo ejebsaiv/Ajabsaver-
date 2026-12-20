@@ -2126,6 +2126,7 @@ def _chat_add_users_keyboard():
     )
 
 
+# autodel_style_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -3208,7 +3209,7 @@ def _ex_menu_screen(uid: int):
         f"💾 چت‌های ذخیره خودکار: <b>{len(user['auto_save']['chats'])}</b>"
     )
     rows = [
-        [_ex_button("حذف خودکار: " + ("روشن" if user["auto_delete_command"] else "خاموش") + " (تغییر)", "ex:autodel")],
+        [_ex_button("حذف خودکار: " + ("روشن" if user["auto_delete_command"] else "خاموش") + " (تغییر)", "ex:autodel", "success" if user["auto_delete_command"] else "danger")],
         [_ex_button("سکرت چت", "sc:menu")],
         [_ex_button("دستورهای سفارشی", "ex:cmds")],
         [_ex_button("ذخیره خودکار چت‌ها", "ex:chats")],
