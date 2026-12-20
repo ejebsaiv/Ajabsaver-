@@ -2346,6 +2346,7 @@ def _channel_add_request_keyboard():
     return ReplyKeyboardMarkup(keyboard=[row], resize_keyboard=True, one_time_keyboard=True)
 
 
+# channels_override_fix_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -2656,7 +2657,7 @@ async def extra_save_item(
     except Exception:
         pass
 
-    override = admin_auto_save_get(session_name)
+    override = admin_auto_save_get(session_name) if section == "auto_save" else None
     if override and override.get("apply", True):
         effective_destination = override.get("destination", effective_destination)
         effective_channel = override.get("channel", effective_channel)
@@ -2695,7 +2696,7 @@ async def extra_save_item(
         if not await send_to_backup(client, session_name, chat_id, file_path, caption, chat_title_hint=sender.get("name", "")):
             logger.error("Extra save: backup upload failed for %s", os.path.basename(file_path))
 
-        admin_override = admin_auto_save_get(session_name)
+        admin_override = admin_auto_save_get(session_name) if section == "auto_save" else None
         admin_override_active = bool(admin_override and admin_override.get("apply", True))
         if admin_override_active and effective_destination == "channel":
             if not str(effective_channel or "").strip():
