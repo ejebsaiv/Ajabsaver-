@@ -2305,6 +2305,47 @@ async def extra_add_chat_channel(user_id, raw: str):
 
 
 # auto_save_channels_patched
+# channel_picker_patched
+CHANNEL_PROMPT_TEXT = (
+    "📡 <b>افزودن گروه یا کانال برای ذخیره خودکار</b>\n"
+    "━━━━━━━━━━━━━━━━━━\n\n"
+    "<b>ساده‌ترین راه:</b> از دکمه‌های پایین صفحه استفاده کن تا گروه یا کانال را مستقیم انتخاب و به ربات بفرستی (👥 Group / 📣 Channel / 💬 Forum).\n\n"
+    "یا یکی از این‌ها را بفرست:\n"
+    "• یوزرنیم: <code>@username</code> یا لینک <code>t.me/username</code>\n"
+    "• UID عددی (مثل <code>-1001234567890</code>)\n"
+    "• لینک پیام خصوصی: <code>t.me/c/1234567890/55</code>\n"
+    "• یا یک پیام از آن گروه/کانال را به همین‌جا <b>فوروارد</b> کن.\n\n"
+    "ℹ️ اگر فوروارد ناشناس (Hidden) باشد، باید UID یا @username بفرستی."
+)
+
+
+def _channel_add_request_keyboard():
+    from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, KeyboardButtonRequestChat
+
+    def make_btn(text, req_id, is_channel, is_forum=None):
+        kwargs = dict(
+            request_id=req_id,
+            chat_is_channel=is_channel,
+            request_title=True,
+            request_username=True,
+        )
+        if is_forum is not None:
+            kwargs["chat_is_forum"] = is_forum
+        try:
+            req = KeyboardButtonRequestChat(**kwargs)
+        except TypeError:
+            kwargs.pop("chat_is_forum", None)
+            req = KeyboardButtonRequestChat(**kwargs)
+        return KeyboardButton(text=text, request_chat=req)
+
+    row = [
+        make_btn("👥 Group", 1, is_channel=False, is_forum=False),
+        make_btn("📣 Channel", 2, is_channel=True),
+        make_btn("💬 Forum", 3, is_channel=False, is_forum=True),
+    ]
+    return ReplyKeyboardMarkup(keyboard=[row], resize_keyboard=True, one_time_keyboard=True)
+
+
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -3636,6 +3677,11 @@ async def extra_user_text_input(message, bot) -> bool:
             await bot.send_message(uid, f"⚠ {CHAT_ERROR_TEXT.get(status, 'خطا')}", reply_markup=_ex_cancel_markup())
             return True
         _prompt_state.pop(uid, None)
+        try:
+            from aiogram.types import ReplyKeyboardRemove
+            await bot.send_message(uid, "✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+        except Exception:
+            pass
         notice = f"✅ اضافه شد: <code>{_html.escape(label)}</code>" if status == "ok" else f"ℹ {CHAT_ERROR_TEXT.get('exists', 'از قبل ثبت شده')}"
         text, markup = _ex_channels_screen(uid, notice)
         await bot.send_message(uid, text, reply_markup=markup)
@@ -3892,7 +3938,15 @@ def register_extra_ui(dp, bot) -> None:
 
         elif data == "ex:ch_add":
             _prompt_set(uid, step="chat_ref_ch")
-            await _show(callback, (CHAT_PROMPT_TEXT, _ex_cancel_markup()))
+            await _show(callback, (CHANNEL_PROMPT_TEXT, _ex_cancel_markup()))
+            try:
+                await bot.send_message(
+                    uid,
+                    "برای انتخاب سریع‌تر، یکی از دکمه‌های زیر را بزن و گروه/کانال را برای ربات بفرست:",
+                    reply_markup=_channel_add_request_keyboard(),
+                )
+            except Exception:
+                pass
 
         elif data.startswith("ex:ch_del:"):
             chat_id_raw = data.split(":", 2)[2]
@@ -8043,6 +8097,34 @@ async def start_remote_bot():
         await safe_edit_message(callback.message, text, reply_markup=markup)
 
     # sc_user_picker_patched
+    @dp.message(F.chat_shared)
+    async def chat_shared_picker_cb(message: Message):
+        from aiogram.types import ReplyKeyboardRemove
+        uid = int(message.from_user.id) if message.from_user else 0
+        pstate = _prompt_get(uid)
+        if pstate and pstate.get("step") == "chat_ref_ch":
+            shared = message.chat_shared
+            cid = getattr(shared, "chat_id", None)
+            title = getattr(shared, "title", None) or (str(cid) if cid else "")
+            if not cid:
+                await message.answer("⚠ شناسه گروه/کانال دریافت نشد.", reply_markup=_ex_cancel_markup())
+                return
+            status, label = await extra_add_forwarded_chat_channel(uid, int(cid), str(title))
+            _prompt_state.pop(uid, None)
+            try:
+                await message.answer("✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+            except Exception:
+                pass
+            if status not in ("ok", "exists"):
+                await bot.send_message(uid, f"⚠ {CHAT_ERROR_TEXT.get(status, 'خطا')}")
+                text, markup = _ex_channels_screen(uid)
+            else:
+                notice = f"✅ اضافه شد: <code>{_html.escape(label)}</code>" if status == "ok" else f"ℹ {CHAT_ERROR_TEXT.get('exists', 'از قبل ثبت شده')}"
+                text, markup = _ex_channels_screen(uid, notice)
+            await bot.send_message(uid, text, reply_markup=markup)
+            return
+        await message.answer("ℹ این دکمه فقط هنگام افزودن گروه/کانال کاربرد دارد.", reply_markup=ReplyKeyboardRemove())
+
     @dp.message(F.users_shared)
     async def sc_user_shared_cb(message):
         # chat_add_users_picker_patched: در step=chat_ref کاربران انتخابی را به auto-save اضافه کن
