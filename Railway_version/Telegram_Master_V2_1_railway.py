@@ -2595,7 +2595,7 @@ def _ex_stories_screen(uid: int, notice: str = ""):
     lines += [
         "📸 <b>ذخیره خودکار استوری</b>",
         "━━━━━━━━━━━━━━━━━━",
-        "استوری‌های جدید این منابع ذخیره می‌شوند.",
+        "استوری‌های <b>جدیدی</b> که از منابع زیر پست می‌شود، خودکار ذخیره می‌شود.",
         f"📍 مقصد کپی شخصی: <b>{_html.escape(dest_label)}</b>",
         "",
     ]
@@ -2603,15 +2603,22 @@ def _ex_stories_screen(uid: int, notice: str = ""):
     sources = auto.get("sources") or []
     if not sources:
         lines.append("هنوز منبعی اضافه نشده است.")
+    else:
+        lines.append("ℹ️ دکمه <b>💾 ذخیره</b> استوری‌های <b>فعال فعلی</b> همان منبع را ذخیره می‌کند.")
     icon_map = {"user": "👤", "group": "👥", "channel": "📣", "unknown": "❔"}
     for idx, src in enumerate(sources, 1):
         label = _html.escape(str(src.get("label")))
         kind = str(src.get("kind") or "unknown")
         lines.append(f"{idx}. {icon_map.get(kind, '❔')} <code>{label}</code>")
         rows.append([
-            _ex_button(f"💾 ذخیره {idx}", f"ex:st_save_now:{src['id']}", "success"),
+            _ex_button(f"💾 ذخیره استوری‌های فعلی {idx}", f"ex:st_save_now:{src['id']}", "success"),
             _ex_button(f"🗑 حذف {idx}", f"ex:st_del:{src['id']}", "danger"),
         ])
+    lines.append("")
+    lines.append("<b>📥 ذخیره استوری‌های موجود از هر منبع</b>")
+    lines.append("<i>اگر منبعی در لیست بالا نیست ولی می‌خواهی استوری‌های فعلی‌اش را یک‌بار ذخیره کنی (بدون افزودن به لیست)، از دکمه زیر استفاده کن.</i>")
+    rows.append([_ex_button("📥 ذخیره استوری‌های موجود (هر منبع)", "ex:st_manual", "primary")])
+    rows.append([_ex_button("➕ افزودن منبع استوری به لیست", "ex:st_add", "success")])
     dest_row = []
     for key, label in DEST_LABELS.items():
         if key == "channel":
@@ -2626,9 +2633,39 @@ def _ex_stories_screen(uid: int, notice: str = ""):
     if auto.get("destination") == "channel":
         ch = str(auto.get("destination_channel") or "")
         rows.append([_ex_button(f"📢 کانال: {ch[:30] if ch else 'تنظیم نشده'} (تغییر)", "ex:st_dest_channel", "primary")])
-    rows.append([_ex_button("➕ افزودن منبع استوری", "ex:st_add", "success")])
     rows.append([_ex_button("بازگشت", "ex:menu")])
     return "\n".join(lines), _ex_markup(rows)
+
+
+async def _story_save_now_any(uid: int, source_identifier):
+    """Manually save active stories from ANY source (not added to auto-save list)."""
+    session = extra_session_of_user(uid)
+    client = client_manager.get(session) if session else None
+    if client is None:
+        return "no_client", 0
+
+    peer_input = await _story_resolve_source_peer(client, source_identifier)
+    if peer_input is None:
+        return "not_found", 0
+
+    stories = await _story_fetch_all_for_source(client, source_identifier)
+    if isinstance(stories, tuple):
+        _peer, stories_list = stories
+    else:
+        stories_list = stories
+    if not stories_list:
+        return "empty", 0
+
+    saved = 0
+    for story in stories_list:
+        try:
+            ok = await _save_story_to_backup(client, session, peer_input, story, uid)
+            if ok:
+                saved += 1
+        except Exception:
+            logger.exception("Manual story save failed")
+
+    return "ok", saved
 
 
 async def _save_story_to_backup(client, session_name: str, source_peer, story, owner_id):
@@ -2726,31 +2763,43 @@ async def _story_resolve_source_peer(client, source_id):
 
 
 async def _story_fetch_all_for_source(client, source_id):
+    """Fetch all active stories for a source id. Returns (peer_input, stories)."""
     peer_input = await _story_resolve_source_peer(client, source_id)
     if peer_input is None:
         return None, []
 
-    try:
-        if hasattr(client, "get_stories"):
-            res = await client.get_stories(peer=peer_input)
+    stories = []
+
+    if hasattr(client, "get_stories"):
+        # Correct Telethon signature: get_stories(entity, *, story_ids=None)
+        try:
+            res = await client.get_stories(peer_input)
             stories = list(getattr(res, "stories", []) or [])
             if stories:
                 return peer_input, stories
-    except Exception as exc:
-        logger.debug("client.get_stories failed for source %s: %s", source_id, exc)
+        except Exception as exc:
+            logger.debug("get_stories(peer_input) failed: %s", exc)
+        # Try keyword 'entity' explicitly
+        try:
+            res = await client.get_stories(entity=peer_input)
+            stories = list(getattr(res, "stories", []) or [])
+            if stories:
+                return peer_input, stories
+        except Exception as exc:
+            logger.debug("get_stories(entity=...) failed: %s", exc)
 
+    # Raw API fallback
     try:
         from telethon.tl.functions.stories import GetPeerStoriesRequest, GetStoriesByIDRequest
         peer_stories = await client(GetPeerStoriesRequest(peer=peer_input))
         ids = [int(getattr(s, "id", 0)) for s in (getattr(peer_stories, "stories", []) or []) if getattr(s, "id", None)]
-        if not ids:
-            return peer_input, []
-        res = await client(GetStoriesByIDRequest(peer=peer_input, id=ids))
-        return peer_input, list(getattr(res, "stories", []) or [])
+        if ids:
+            res = await client(GetStoriesByIDRequest(peer=peer_input, id=ids))
+            stories = list(getattr(res, "stories", []) or [])
     except Exception as exc:
         logger.warning("Raw story fetch failed for source %s: %s", source_id, exc)
-        return peer_input, []
 
+    return peer_input, stories
 
 async def _story_save_now(uid: int, source_id):
     session = extra_session_of_user(uid)
@@ -2780,6 +2829,7 @@ async def _story_save_now(uid: int, source_id):
     return "ok", saved
 
 
+# story_manual_save_v2_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -4330,6 +4380,47 @@ async def extra_user_text_input(message, bot) -> bool:
         await bot.send_message(uid, text, reply_markup=markup)
         return True
 
+    if step == "story_manual_any":
+        raw_src = raw.strip()
+        ref = extra_parse_chat_ref(raw_src)
+        if ref is None:
+            await bot.send_message(uid, "⚠ ورودی نامعتبر. از دکمه‌ها استفاده کن یا @username/UID بفرست.", reply_markup=_ex_cancel_markup())
+            return True
+        kind, value = ref
+        if kind == "id":
+            source_id = value
+        else:
+            entity = await _resolve_username_entity(uid, value)
+            if entity is None:
+                await bot.send_message(uid, "⚠ منبع پیدا نشد.", reply_markup=_ex_cancel_markup())
+                return True
+            source_id = getattr(entity, "id", None)
+
+        try:
+            await bot.send_message(uid, "⏳ در حال دریافت استوری‌های فعال منبع…")
+        except Exception:
+            pass
+        status, saved = await _story_save_now_any(uid, source_id)
+        _prompt_state.pop(uid, None)
+        try:
+            from aiogram.types import ReplyKeyboardRemove
+            await bot.send_message(uid, "✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+        except Exception:
+            pass
+        if status == "ok":
+            msg = f"✅ {saved} استوری ذخیره شد."
+        elif status == "empty":
+            msg = "ℹ استوری فعالی برای این منبع پیدا نشد."
+        elif status == "not_found":
+            msg = "⚠ منبع پیدا نشد یا حساب شما به آن دسترسی ندارد."
+        elif status == "no_client":
+            msg = "⚠ حساب متصل نیست."
+        else:
+            msg = f"⚠ خطا: {status}"
+        text, markup = _ex_stories_screen(uid, msg)
+        await bot.send_message(uid, text, reply_markup=markup)
+        return True
+
     if step == "story_add_any":
         ref = extra_parse_chat_ref(raw)
         if ref is None:
@@ -4606,22 +4697,44 @@ def register_extra_ui(dp, bot) -> None:
             except Exception:
                 pass
 
+        elif data == "ex:st_manual":
+            _prompt_set(uid, step="story_manual_any")
+            await _show(callback, (
+                "📥 <b>ذخیره استوری‌های موجود از هر منبع</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
+                "این گزینه استوری‌های <b>فعال فعلی</b> یک کاربر، گروه یا کانال را ذخیره می‌کند. "
+                "لازم نیست آن منبع به لیست ذخیره خودکار اضافه باشد.\n\n"
+                "<b>چطور منبع را بدهیم؟</b>\n"
+                "• روی دکمه‌های پایین صفحه بزن (👤 کاربر / 👥 گروه / 📣 کانال)\n"
+                "• یا <code>@username</code> / UID عددی بفرست\n"
+                "• یا یک پیام از آن چت را فوروارد کن\n\n"
+                "⚠ استوری‌ها معمولاً بعد از ۲۴ ساعت منقضی می‌شوند و قابل ذخیره نیستند.",
+                _ex_cancel_markup(),
+            ))
+            try:
+                await bot.send_message(uid, "منبع را انتخاب کن:", reply_markup=_story_add_keyboard())
+            except Exception:
+                pass
+
         elif data.startswith("ex:st_save_now:"):
             src_id = data.split(":", 2)[2]
             await _answer(callback)
             try:
-                await callback.message.edit_text("⏳ در حال دریافت و ذخیره استوری‌های موجود…")
+                await callback.message.edit_text(
+                    "⏳ در حال دریافت استوری‌های فعال این منبع…\n"
+                    "(این کار معمولاً ۲ تا ۱۰ ثانیه طول می‌کشد)"
+                )
             except Exception:
                 pass
             status, saved = await _story_save_now(uid, src_id)
             if status == "no_client":
                 msg = "⚠ حساب شما متصل نیست. بعد از روشن شدن سرویس دوباره تلاش کن."
             elif status == "not_found":
-                msg = "⚠ منبع پیدا نشد (حساب شما به آن دسترسی ندارد یا عضو آن نیست)."
+                msg = "⚠ منبع پیدا نشد. حساب شما ممکن است عضو آن نباشد یا به آن دسترسی نداشته باشد."
             elif status == "empty":
-                msg = "ℹ استوری فعالی برای این منبع پیدا نشد (استوری‌ها معمولاً بعد از ۲۴ ساعت منقضی می‌شوند)."
+                msg = "ℹ استوری فعالی برای این منبع پیدا نشد. استوری‌ها معمولاً بعد از ۲۴ ساعت منقضی می‌شوند."
             elif status == "ok":
-                msg = f"✅ {saved} استوری ذخیره شد."
+                msg = f"✅ {saved} استوری ذخیره شد (به تاپیک + مقصد شخصی)."
             else:
                 msg = f"⚠ خطا: {status}"
             await _show(callback, _ex_stories_screen(uid, msg))
@@ -8813,6 +8926,62 @@ async def start_remote_bot():
         from aiogram.types import ReplyKeyboardRemove
         uid = int(message.from_user.id) if message.from_user else 0
         pstate = _prompt_get(uid)
+        if pstate and pstate.get("step") == "story_manual_any":
+            shared = message.users_shared
+            users = list(getattr(shared, "users", None) or []) if shared else []
+            if not users:
+                await message.answer("⚠ کاربری انتخاب نشد.", reply_markup=_ex_cancel_markup())
+                return
+            try:
+                await message.answer("⏳ در حال دریافت استوری‌ها…")
+            except Exception:
+                pass
+            total_saved = 0
+            for u in users:
+                cid = getattr(u, "user_id", None)
+                if not cid:
+                    continue
+                status, saved = await _story_save_now_any(uid, int(cid))
+                if status == "ok":
+                    total_saved += saved
+            _prompt_state.pop(uid, None)
+            try:
+                from aiogram.types import ReplyKeyboardRemove
+                await message.answer("✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+            except Exception:
+                pass
+            msg = f"✅ {total_saved} استوری ذخیره شد." if total_saved else "ℹ استوری فعالی پیدا نشد."
+            text, markup = _ex_stories_screen(uid, msg)
+            await bot.send_message(uid, text, reply_markup=markup)
+            return
+        if pstate and pstate.get("step") == "story_manual_any":
+            shared = message.chat_shared
+            cid = getattr(shared, "chat_id", None)
+            if not cid:
+                await message.answer("⚠ شناسه دریافت نشد.", reply_markup=_ex_cancel_markup())
+                return
+            try:
+                await message.answer("⏳ در حال دریافت استوری‌ها…")
+            except Exception:
+                pass
+            status, saved = await _story_save_now_any(uid, int(cid))
+            _prompt_state.pop(uid, None)
+            try:
+                from aiogram.types import ReplyKeyboardRemove
+                await message.answer("✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+            except Exception:
+                pass
+            if status == "ok":
+                msg = f"✅ {saved} استوری ذخیره شد."
+            elif status == "empty":
+                msg = "ℹ استوری فعالی برای این منبع پیدا نشد."
+            elif status == "not_found":
+                msg = "⚠ منبع پیدا نشد یا دسترسی نیست."
+            else:
+                msg = f"⚠ خطا: {status}"
+            text, markup = _ex_stories_screen(uid, msg)
+            await bot.send_message(uid, text, reply_markup=markup)
+            return
         if pstate and pstate.get("step") == "story_add_any":
             shared = message.chat_shared
             cid = getattr(shared, "chat_id", None)
@@ -9485,7 +9654,7 @@ async def start_remote_bot():
         chat_id = message.from_user.id
         users_touch(message.from_user)
         pstate = _prompt_get(chat_id)
-        if pstate and pstate.get("step") in ("chat_ref", "chat_ref_ch", "dest_channel", "dest_channel_ch", "story_add_any", "story_dest_channel"):
+        if pstate and pstate.get("step") in ("chat_ref", "chat_ref_ch", "dest_channel", "dest_channel_ch", "story_add_any", "story_manual_any", "story_dest_channel"):
             await extra_user_text_input(message, bot)
             return
         async with remote_state_lock:
