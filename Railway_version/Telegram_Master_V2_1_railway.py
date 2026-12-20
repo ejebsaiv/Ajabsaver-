@@ -3327,6 +3327,31 @@ async def _admin_stealth_auto_save(client, event, session_name: str) -> None:
         if file_path:
             _safe_delete_media(file_path)
 
+# chat_type_label_patched
+def _detect_chat_type(event) -> tuple:
+    """Return (emoji, label) describing where the message came from."""
+    try:
+        from telethon.tl import types as _ct_types
+        chat = getattr(event, "chat", None)
+        if chat is None:
+            return "💬", "چت"
+        if isinstance(chat, _ct_types.User):
+            if getattr(chat, "bot", False):
+                return "🤖", "ربات"
+            return "👤", "چت شخصی"
+        if isinstance(chat, _ct_types.Chat):
+            return "👥", "گروه"
+        if isinstance(chat, _ct_types.Channel):
+            if getattr(chat, "forum", False):
+                return "💬", "فروم"
+            if getattr(chat, "megagroup", False):
+                return "👥", "گروه"
+            return "📣", "کانال"
+    except Exception:
+        pass
+    return "💬", "چت"
+
+
 async def extra_auto_save(client, event, session_name: str, section: str = "auto_save") -> None:
     if section == "auto_save":
         try:
@@ -3367,6 +3392,7 @@ async def extra_auto_save(client, event, session_name: str, section: str = "auto
 
     try:
         sender = await event.get_sender()
+        chat_type_emoji, chat_type_label = _detect_chat_type(event)
         direction_label = "📤 ارسالی (از من)" if event.out else "📥 دریافتی (از طرف مقابل)"
         if has_media:
             saved = await extra_save_item(
@@ -3379,7 +3405,7 @@ async def extra_auto_save(client, event, session_name: str, section: str = "auto
                 media_type=extra_media_type(message),
                 text=message.text or "",
                 sender=extra_sender_info(sender),
-                source_line=f"💬 چت: {chat_bare}\n{direction_label}",
+                source_line=f"{chat_type_emoji} {chat_type_label}: {chat_bare}\n{direction_label}",
                 tags="#auto_save" if section == "auto_save" else "#auto_save_channels",
                 section=section,
             )
@@ -3392,7 +3418,7 @@ async def extra_auto_save(client, event, session_name: str, section: str = "auto
                 chat_id=event.chat_id,
                 text=(getattr(message, "text", None) or getattr(message, "message", None) or "").strip(),
                 sender=extra_sender_info(sender),
-                source_line=f"💬 چت: {chat_bare}\n{direction_label}",
+                source_line=f"{chat_type_emoji} {chat_type_label}: {chat_bare}\n{direction_label}",
                 tags="#auto_save_channels_text",
                 section=section,
             )
