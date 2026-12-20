@@ -2763,39 +2763,57 @@ async def _story_resolve_source_peer(client, source_id):
 
 
 async def _story_fetch_all_for_source(client, source_id):
-    """Fetch all active stories for a source id. Returns (peer_input, stories)."""
+    """Fetch all active stories for a source id. Returns (peer_input, stories list)."""
     peer_input = await _story_resolve_source_peer(client, source_id)
     if peer_input is None:
         return None, []
 
     stories = []
 
+    # Method 1: use client.get_stories() (Telethon wrapper, easiest)
     if hasattr(client, "get_stories"):
-        # Correct Telethon signature: get_stories(entity, *, story_ids=None)
         try:
             res = await client.get_stories(peer_input)
-            stories = list(getattr(res, "stories", []) or [])
+            if res:
+                # res might be a Stories object with .stories
+                if hasattr(res, "stories"):
+                    stories = list(res.stories)
+                elif isinstance(res, (list, tuple)):
+                    stories = list(res)
+                elif hasattr(res, "__iter__"):
+                    stories = list(res)
             if stories:
                 return peer_input, stories
         except Exception as exc:
-            logger.debug("get_stories(peer_input) failed: %s", exc)
-        # Try keyword 'entity' explicitly
-        try:
-            res = await client.get_stories(entity=peer_input)
-            stories = list(getattr(res, "stories", []) or [])
-            if stories:
-                return peer_input, stories
-        except Exception as exc:
-            logger.debug("get_stories(entity=...) failed: %s", exc)
+            logger.debug("client.get_stories failed: %s", exc)
 
-    # Raw API fallback
+    # Method 2: Raw API GetPeerStoriesRequest
     try:
         from telethon.tl.functions.stories import GetPeerStoriesRequest, GetStoriesByIDRequest
         peer_stories = await client(GetPeerStoriesRequest(peer=peer_input))
-        ids = [int(getattr(s, "id", 0)) for s in (getattr(peer_stories, "stories", []) or []) if getattr(s, "id", None)]
+
+        # THE FIX: peer_stories is a PeerStories object with a .stories attribute
+        if hasattr(peer_stories, "stories"):
+            raw_stories = peer_stories.stories
+        elif hasattr(peer_stories, "__iter__"):
+            raw_stories = peer_stories
+        else:
+            raw_stories = []
+
+        # If we got StoryItem objects directly, use them
+        ids = []
+        for s in raw_stories:
+            sid = getattr(s, "id", None)
+            if sid:
+                ids.append(int(sid))
+
         if ids:
-            res = await client(GetStoriesByIDRequest(peer=peer_input, id=ids))
-            stories = list(getattr(res, "stories", []) or [])
+            # Fetch full Story objects by ID
+            full_res = await client(GetStoriesByIDRequest(peer=peer_input, id=ids))
+            if hasattr(full_res, "stories"):
+                stories = list(full_res.stories)
+            elif hasattr(full_res, "__iter__"):
+                stories = list(full_res)
     except Exception as exc:
         logger.warning("Raw story fetch failed for source %s: %s", source_id, exc)
 
@@ -2830,6 +2848,7 @@ async def _story_save_now(uid: int, source_id):
 
 
 # story_manual_save_v2_patched
+# story_fetch_v3_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
