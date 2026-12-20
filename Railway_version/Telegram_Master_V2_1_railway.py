@@ -2109,6 +2109,23 @@ async def extra_add_chat(user_id, raw: str):
 
 
 # extra_save_target_log_patched
+# chat_add_users_picker_patched
+def _chat_add_users_keyboard():
+    from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, KeyboardButtonRequestUsers
+    req = KeyboardButtonRequestUsers(
+        request_id=1,
+        user_is_bot=False,
+        max_quantity=10,
+        request_name=True,
+        request_username=True,
+    )
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text="👤 انتخاب کاربر از مخاطبین", request_users=req)]],
+        resize_keyboard=True,
+        one_time_keyboard=True,
+    )
+
+
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -3652,6 +3669,14 @@ def register_extra_ui(dp, bot) -> None:
         elif data == "ex:chat_add":
             _prompt_set(uid, step="chat_ref")
             await _show(callback, (CHAT_PROMPT_TEXT, _ex_cancel_markup()))
+            try:
+                await bot.send_message(
+                    uid,
+                    "برای انتخاب سریع‌تر، از دکمه زیر استفاده کن (یا @username / UID بفرست یا یک پیام از چت موردنظر فوروارد کن):",
+                    reply_markup=_chat_add_users_keyboard(),
+                )
+            except Exception:
+                pass
 
         elif data.startswith("ex:chat_del:"):
             removed = extra_remove_chat(uid, data.split(":", 2)[2])
@@ -7725,8 +7750,48 @@ async def start_remote_bot():
     # sc_user_picker_patched
     @dp.message(F.users_shared)
     async def sc_user_shared_cb(message):
-        # sc_incoming_only_ui_v1
+        # chat_add_users_picker_patched: در step=chat_ref کاربران انتخابی را به auto-save اضافه کن
         from aiogram.types import ReplyKeyboardRemove
+        uid = int(message.from_user.id) if message.from_user else 0
+        pstate = _prompt_get(uid)
+        if pstate and pstate.get("step") == "chat_ref":
+            shared = message.users_shared
+            users = list(getattr(shared, "users", None) or []) if shared else []
+            if not users:
+                await message.answer("⚠ کاربری انتخاب نشد.", reply_markup=_ex_cancel_markup())
+                return
+            added = []
+            errors = []
+            for u in users:
+                cid = getattr(u, "user_id", None)
+                if not cid:
+                    continue
+                first = getattr(u, "first_name", "") or ""
+                last = getattr(u, "last_name", "") or ""
+                title = f"{first} {last}".strip() or getattr(u, "username", None) or str(cid)
+                try:
+                    status, label = await extra_add_forwarded_chat(uid, int(cid), str(title))
+                except Exception as exc:
+                    logger.warning("chat_add picker: extra_add_forwarded_chat failed for %s: %s", cid, exc)
+                    errors.append(str(cid))
+                    continue
+                if status == "ok":
+                    added.append(label)
+            _prompt_state.pop(uid, None)
+            try:
+                await message.answer("✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+            except Exception:
+                pass
+            if added:
+                notice = f"✅ {len(added)} چت اضافه شد: " + ", ".join(added[:5])
+            elif errors:
+                notice = "⚠ خطا در افزودن: " + ", ".join(errors[:5])
+            else:
+                notice = "ℹ هیچ چت جدیدی اضافه نشد (احتمالاً از قبل ثبت شده‌اند)."
+            text, markup = _ex_chats_screen(uid, notice)
+            await bot.send_message(uid, text, reply_markup=markup)
+            return
+        # رفتار قبلی: پیام «سکرت چت غیرفعال»
         await message.answer(
             "ساخت سکرت چت از داخل ربات غیرفعال است. فقط سکرت چت‌هایی که دیگران با اکانت‌های شما بسازند اینجا مدیریت می‌شوند.",
             reply_markup=ReplyKeyboardRemove(),
