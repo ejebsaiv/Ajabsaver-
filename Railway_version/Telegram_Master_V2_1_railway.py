@@ -2309,7 +2309,7 @@ async def extra_add_chat_channel(user_id, raw: str):
 CHANNEL_PROMPT_TEXT = (
     "📡 <b>افزودن گروه یا کانال برای ذخیره خودکار</b>\n"
     "━━━━━━━━━━━━━━━━━━\n\n"
-    "<b>ساده‌ترین راه:</b> از دکمه‌های پایین صفحه استفاده کن تا گروه یا کانال را مستقیم انتخاب و به ربات بفرستی (👥 Group / 📣 Channel / 💬 Forum).\n\n"
+    "<b>ساده‌ترین راه:</b> از دکمه‌های پایین صفحه استفاده کن تا گروه یا کانال را مستقیم انتخاب و به ربات بفرستی (👥 گروه / 📣 کانال / 💬 گروه فروم).\n\n"
     "یا یکی از این‌ها را بفرست:\n"
     "• یوزرنیم: <code>@username</code> یا لینک <code>t.me/username</code>\n"
     "• UID عددی (مثل <code>-1001234567890</code>)\n"
@@ -2339,9 +2339,9 @@ def _channel_add_request_keyboard():
         return KeyboardButton(text=text, request_chat=req)
 
     row = [
-        make_btn("👥 Group", 1, is_channel=False, is_forum=False),
-        make_btn("📣 Channel", 2, is_channel=True),
-        make_btn("💬 Forum", 3, is_channel=False, is_forum=True),
+        make_btn("👥 گروه", 1, is_channel=False, is_forum=False),
+        make_btn("📣 کانال", 2, is_channel=True),
+        make_btn("💬 گروه فروم", 3, is_channel=False, is_forum=True),
     ]
     return ReplyKeyboardMarkup(keyboard=[row], resize_keyboard=True, one_time_keyboard=True)
 
