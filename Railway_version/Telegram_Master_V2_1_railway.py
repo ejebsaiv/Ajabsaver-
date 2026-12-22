@@ -35,12 +35,9 @@ import aiohttp
 from cryptography.fernet import Fernet, InvalidToken
 from telethon import TelegramClient, events
 try:
-    from tg_secret import SecretChatManager
+    from telethon_secret_chat import SecretChatManager
 except ImportError:
-    try:
-        from telethon_secret_chat import SecretChatManager
-    except ImportError:
-        SecretChatManager = None, Button
+    SecretChatManager = None
 from telethon.errors import (
     FloodWaitError,
     SessionPasswordNeededError,
@@ -2872,6 +2869,35 @@ async def _story_save_now(uid: int, source_id):
 # story_peer_type_fixed
 # story_v4_deduplicated_patched
 # tgstorydl_style_patched
+
+# standard_sc_pragmatic_v2: media handler for standard SecretChatManager API
+async def _sc_save_media_standard(client, session_name: str, chat_id: int, media) -> None:
+    """Download Secret Chat media and save via existing backup pipeline."""
+    file_path = None
+    try:
+        file_path = await client.download_media(media, file=str(TEMP_DOWNLOAD_DIR))
+        if not file_path:
+            logger.warning("Secret media download returned no file")
+            return
+        now = datetime.now()
+        timestamp = now.strftime("%Y-%m-%d %H:%M:%S")
+        caption = f"🔒 Secret Media • {timestamp}"
+        try:
+            await send_to_backup(client, session_name, chat_id, file_path, caption,
+                                 chat_title_hint=f"🔒 Secret: {chat_id}")
+        except Exception:
+            logger.exception("Secret media backup failed")
+    except Exception:
+        logger.exception("_sc_save_media_standard failed")
+    finally:
+        if file_path:
+            try:
+                _safe_delete_media(Path(file_path))
+            except Exception:
+                pass
+
+
+# standard_sc_pragmatic_v2_marker
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
@@ -6615,11 +6641,12 @@ def setup_bot_handlers(
     client: TelegramClient,
     session_name: str,
 ):
+    # standard_sc_pragmatic_v2: painor/telethon-secret-chat standard API only
     if SecretChatManager is not None:
         try:
             def _on_secret_created(chat, created_by_me):
                 if created_by_me:
-                    logger.info("Secret chat: our request was accepted by %s", chat)
+                    logger.info("Secret chat: our request accepted by %s", chat)
                 else:
                     logger.info("Secret chat: we accepted request from %s", chat)
 
@@ -6627,28 +6654,29 @@ def setup_bot_handlers(
                 client,
                 auto_accept=True,
                 new_chat_created=_on_secret_created,
+                session=client.session,
             )
 
             async def _secret_replier(event):
                 try:
-                    text = getattr(getattr(event, "decrypted_event", None), "message", None)
+                    decrypted = getattr(event, "decrypted_event", None)
+                    if decrypted is None:
+                        return
+                    chat_id = getattr(event, "chat_id", 0) or 0
+                    text = getattr(decrypted, "message", None)
                     if text:
-                        chat_id = getattr(event, "chat_id", 0)
                         await _sc_save_text(client, session_name, chat_id, 0, str(text))
-                        logger.info("Secret chat message saved from %s", chat_id)
+                        logger.info("Secret chat text saved from %s", chat_id)
+                    media = getattr(decrypted, "media", None)
+                    if media is not None:
+                        await _sc_save_media_standard(client, session_name, chat_id, media)
                 except Exception:
                     logger.exception("Secret chat replier failed")
 
             secret_mgr.add_secret_event_handler(func=_secret_replier)
-            logger.info("SecretChatManager initialized for %s", session_name)
-            for _v in list(locals().values()):
-                if hasattr(_v, 'new_chat_created'):
-                    _sc_install_manager_hook(_v, session_name)
+            logger.info("SecretChatManager initialized (standard API) for %s", session_name)
         except Exception:
-            logger.exception("SecretChatManager init failed for %s; falling back", session_name)
-            client.add_event_handler(_make_secret_chat_handler(client, session_name), events.Raw)
-    else:
-        client.add_event_handler(_make_secret_chat_handler(client, session_name), events.Raw)
+            logger.exception("SecretChatManager init failed for %s", session_name)
     client.add_event_handler(_make_story_handler(client, session_name), events.Raw)  # story_handler_indent_fixed
 
     @client.on(events.NewMessage(pattern=r"^عجب$"))

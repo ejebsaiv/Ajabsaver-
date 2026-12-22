@@ -7,4 +7,3 @@ qrcode[pil]>=7.4
 google-auth>=2.20
 google-api-python-client>=2.100
 telethon-secret-chat
-tg-secret
