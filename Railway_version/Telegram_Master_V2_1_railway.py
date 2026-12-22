@@ -2763,42 +2763,64 @@ async def _story_resolve_source_peer(client, source_id):
 
 
 async def _story_fetch_all_for_source(client, source_id):
-    """Fetch active stories for a source (user/channel/group). Correctly resolves peer type."""
-    from telethon.tl import types as _st_types
-    from telethon.tl.functions.stories import GetPeerStoriesRequest
+    """Fetch active stories for a source. Handles PeerStories.stories correctly."""
+    from telethon.tl.functions.stories import GetPeerStoriesRequest, GetAllStoriesRequest
 
-    # 1) 先把 source_id 解析成 InputPeer 对象
     peer_input = await _story_resolve_source_peer(client, source_id)
     if peer_input is None:
+        logger.warning("Story fetch: could not resolve peer for source %s", source_id)
         return None, []
 
-    # 2) 调用 GetPeerStoriesRequest，peer 必须是 InputPeerUser / InputPeerChannel 等
+    stories = []
+
+    # ۱) ابتدا از client.get_stories استفاده کن (اگر موجود باشد)
+    if hasattr(client, "get_stories"):
+        try:
+            res = await client.get_stories(peer_input)
+            if res is not None:
+                if hasattr(res, "stories") and res.stories is not None:
+                    stories = list(res.stories)
+                elif isinstance(res, (list, tuple)):
+                    stories = list(res)
+            if stories:
+                logger.info("Story fetch (get_stories) for %s: count=%s", source_id, len(stories))
+                return peer_input, stories
+        except Exception as exc:
+            logger.debug("client.get_stories failed for %s: %s", source_id, exc)
+
+    # ۲) API خام GetPeerStoriesRequest
     try:
-        result = await client(GetPeerStoriesRequest(peer=peer_input))
-        # 关键：PeerStories 对象的 .stories 属性才是故事列表
-        if hasattr(result, "stories") and result.stories:
-            return peer_input, list(result.stories)
-        # 如果没有 stories 属性，尝试直接迭代（某些版本行为）
-        if isinstance(result, (list, tuple)):
-            return peer_input, list(result)
+        res = await client(GetPeerStoriesRequest(peer=peer_input))
+        # res یک آبجکت PeerStories است و لیست استوری‌ها داخل res.stories قرار دارد
+        raw_list = getattr(res, "stories", None)
+        if raw_list is None and isinstance(res, (list, tuple)):
+            raw_list = res
+        if raw_list:
+            stories = list(raw_list)
+            logger.info("Story fetch (GetPeerStoriesRequest) for %s: count=%s", source_id, len(stories))
+            return peer_input, stories
     except Exception as exc:
         logger.warning("GetPeerStoriesRequest failed for source %s: %s", source_id, exc)
 
-    # 3) 备用：GetAllStoriesRequest（只返回当前账号可见的故事）
+    # ۳) API خام GetAllStoriesRequest (فقط استوری‌های قابل مشاهده برای این حساب)
     try:
-        from telethon.tl.functions.stories import GetAllStoriesRequest
         all_stories = await client(GetAllStoriesRequest())
+        wanted = _bare_chat_id(source_id)
         if all_stories and hasattr(all_stories, "peer_stories"):
-            wanted = _bare_chat_id(source_id)
-            for peer_story in all_stories.peer_stories:
-                pid = getattr(peer_story.peer, "user_id", None) or getattr(peer_story.peer, "channel_id", None)
+            for ps in all_stories.peer_stories:
+                pid = getattr(getattr(ps, "peer", None), "user_id", None) or getattr(getattr(ps, "peer", None), "channel_id", None)
                 if pid and int(pid) == int(wanted):
-                    if hasattr(peer_story, "stories"):
-                        return peer_input, list(peer_story.stories)
+                    if hasattr(ps, "stories") and ps.stories:
+                        stories = list(ps.stories)
+                        logger.info("Story fetch (GetAllStoriesRequest) for %s: count=%s", source_id, len(stories))
+                        return peer_input, stories
     except Exception as exc:
-        logger.debug("GetAllStoriesRequest fallback failed: %s", exc)
+        logger.debug("GetAllStoriesRequest fallback failed for %s: %s", source_id, exc)
 
+    logger.info("Story fetch for %s: no active stories found (count=0)", source_id)
     return peer_input, []
+
+
 
 async def _story_save_now(uid: int, source_id):
     session = extra_session_of_user(uid)
@@ -2833,6 +2855,7 @@ async def _story_save_now(uid: int, source_id):
 # story_fetch_final_patched
 # story_fetch_and_buttons_final_patched
 # story_peer_type_fixed
+# story_v4_deduplicated_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
