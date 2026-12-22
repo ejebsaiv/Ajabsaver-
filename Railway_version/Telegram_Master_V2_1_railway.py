@@ -2669,20 +2669,42 @@ async def _story_save_now_any(uid: int, source_identifier):
 
 
 async def _save_story_to_backup(client, session_name: str, source_peer, story, owner_id):
-    """Download story media and route to backup + personal copy."""
+    """Download story media + thumbnail (TgStoryDl style) and route to backup + personal copy."""
     try:
         entity = await client.get_entity(source_peer)
         title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(getattr(entity, "id", source_peer))
-        kind = _detect_source_kind(entity)
         chat_id = getattr(entity, "id", source_peer)
         sender = extra_sender_info(entity)
         media = getattr(story, "media", None)
         if media is None:
             return False
+
         media_type = "video" if "video" in type(media).__name__.lower() else "photo"
         caption = getattr(story, "caption", "") or ""
         source_line = f"📸 استوری از {title}"
-        return await extra_save_item(
+
+        # TgStoryDl: فایل اصلی + تامبنیل
+        file_path = await client.download_media(media)
+        thumb_path = None
+        try:
+            thumb_path = await client.download_media(media, thumb=-1)
+        except Exception:
+            pass
+
+        if not file_path:
+            logger.error("Story media download returned no file for %s", source_id)
+            return False
+
+        # attributes از document (برای حفظ نوع فایل در ارسال)
+        attributes = None
+        try:
+            if hasattr(media, "document") and getattr(media, "document", None) is not None:
+                attributes = getattr(media.document, "attributes", None)
+        except Exception:
+            pass
+
+        # ارسال از طریق مسیر معمول (تاپیک فروم + کپی شخصی)
+        ok = await extra_save_item(
             client,
             owner_id,
             "saved",
@@ -2696,10 +2718,24 @@ async def _save_story_to_backup(client, session_name: str, source_peer, story, o
             tags="#auto_save_stories",
             section="auto_save_stories",
         )
+
+        # پاک‌سازی فایل‌های موقت
+        import os as _os
+        if file_path and _os.path.exists(file_path):
+            try:
+                _os.remove(file_path)
+            except OSError:
+                pass
+        if thumb_path and _os.path.exists(thumb_path):
+            try:
+                _os.remove(thumb_path)
+            except OSError:
+                pass
+
+        return ok
     except Exception:
         logger.exception("Story save failed for source %s", source_peer)
         return False
-
 
 def _make_story_handler(client, session_name: str):
     async def handler(update):
@@ -2763,64 +2799,43 @@ async def _story_resolve_source_peer(client, source_id):
 
 
 async def _story_fetch_all_for_source(client, source_id):
-    """Fetch active stories for a source. Handles PeerStories.stories correctly."""
-    from telethon.tl.functions.stories import GetPeerStoriesRequest, GetAllStoriesRequest
+    """Fetch stories using TgStoryDl style: GetPeerStoriesRequest(username) and stories.stories.stories."""
+    from telethon.tl.functions.stories import GetPeerStoriesRequest
 
-    peer_input = await _story_resolve_source_peer(client, source_id)
-    if peer_input is None:
-        logger.warning("Story fetch: could not resolve peer for source %s", source_id)
-        return None, []
-
-    stories = []
-
-    # ۱) ابتدا از client.get_stories استفاده کن (اگر موجود باشد)
-    if hasattr(client, "get_stories"):
+    # TgStoryDl مستقیماً username (رشته) را به GetPeerStoriesRequest می‌دهد.
+    # source_id ممکن است username رشته‌ای یا id عددی باشد؛
+    # اگر عددی بود اول به entity تبدیل می‌کنیم.
+    peer = source_id
+    if isinstance(source_id, (int, float)) or str(source_id).lstrip("-").isdigit():
         try:
-            res = await client.get_stories(peer_input)
-            if res is not None:
-                if hasattr(res, "stories") and res.stories is not None:
-                    stories = list(res.stories)
-                elif isinstance(res, (list, tuple)):
-                    stories = list(res)
-            if stories:
-                logger.info("Story fetch (get_stories) for %s: count=%s", source_id, len(stories))
-                return peer_input, stories
-        except Exception as exc:
-            logger.debug("client.get_stories failed for %s: %s", source_id, exc)
+            peer_input = await _story_resolve_source_peer(client, source_id)
+            if peer_input is not None:
+                peer = peer_input
+        except Exception:
+            pass
 
-    # ۲) API خام GetPeerStoriesRequest
     try:
-        res = await client(GetPeerStoriesRequest(peer=peer_input))
-        # res یک آبجکت PeerStories است و لیست استوری‌ها داخل res.stories قرار دارد
-        raw_list = getattr(res, "stories", None)
-        if raw_list is None and isinstance(res, (list, tuple)):
-            raw_list = res
-        if raw_list:
-            stories = list(raw_list)
-            logger.info("Story fetch (GetPeerStoriesRequest) for %s: count=%s", source_id, len(stories))
-            return peer_input, stories
+        result = await client(GetPeerStoriesRequest(peer))
     except Exception as exc:
         logger.warning("GetPeerStoriesRequest failed for source %s: %s", source_id, exc)
+        return peer, []
 
-    # ۳) API خام GetAllStoriesRequest (فقط استوری‌های قابل مشاهده برای این حساب)
-    try:
-        all_stories = await client(GetAllStoriesRequest())
-        wanted = _bare_chat_id(source_id)
-        if all_stories and hasattr(all_stories, "peer_stories"):
-            for ps in all_stories.peer_stories:
-                pid = getattr(getattr(ps, "peer", None), "user_id", None) or getattr(getattr(ps, "peer", None), "channel_id", None)
-                if pid and int(pid) == int(wanted):
-                    if hasattr(ps, "stories") and ps.stories:
-                        stories = list(ps.stories)
-                        logger.info("Story fetch (GetAllStoriesRequest) for %s: count=%s", source_id, len(stories))
-                        return peer_input, stories
-    except Exception as exc:
-        logger.debug("GetAllStoriesRequest fallback failed for %s: %s", source_id, exc)
+    # ساختار واقعی: result.stories (PeerStories) → .stories (Vector<StoryItem>)
+    peer_stories = getattr(result, "stories", None)
+    stories_list = []
+    if peer_stories is not None:
+        inner = getattr(peer_stories, "stories", None)
+        if inner is not None:
+            stories_list = list(inner)
+        elif isinstance(peer_stories, (list, tuple)):
+            stories_list = list(peer_stories)
 
-    logger.info("Story fetch for %s: no active stories found (count=0)", source_id)
-    return peer_input, []
+    if not stories_list:
+        logger.info("Story fetch for %s: no active stories found (0)", source_id)
+    else:
+        logger.info("Story fetch for %s: found %s stories", source_id, len(stories_list))
 
-
+    return peer, stories_list
 
 async def _story_save_now(uid: int, source_id):
     session = extra_session_of_user(uid)
@@ -2856,6 +2871,7 @@ async def _story_save_now(uid: int, source_id):
 # story_fetch_and_buttons_final_patched
 # story_peer_type_fixed
 # story_v4_deduplicated_patched
+# tgstorydl_style_patched
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
