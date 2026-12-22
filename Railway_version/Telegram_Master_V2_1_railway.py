@@ -2763,43 +2763,42 @@ async def _story_resolve_source_peer(client, source_id):
 
 
 async def _story_fetch_all_for_source(client, source_id):
-    """Fetch active stories for a specific source, using GetAllStoriesRequest (robust)."""
-    # 先解析来源为 peer_input
+    """Fetch active stories for a source (user/channel/group). Correctly resolves peer type."""
+    from telethon.tl import types as _st_types
+    from telethon.tl.functions.stories import GetPeerStoriesRequest
+
+    # 1) 先把 source_id 解析成 InputPeer 对象
     peer_input = await _story_resolve_source_peer(client, source_id)
     if peer_input is None:
         return None, []
 
-    stories = []
+    # 2) 调用 GetPeerStoriesRequest，peer 必须是 InputPeerUser / InputPeerChannel 等
+    try:
+        result = await client(GetPeerStoriesRequest(peer=peer_input))
+        # 关键：PeerStories 对象的 .stories 属性才是故事列表
+        if hasattr(result, "stories") and result.stories:
+            return peer_input, list(result.stories)
+        # 如果没有 stories 属性，尝试直接迭代（某些版本行为）
+        if isinstance(result, (list, tuple)):
+            return peer_input, list(result)
+    except Exception as exc:
+        logger.warning("GetPeerStoriesRequest failed for source %s: %s", source_id, exc)
 
-    # 方法1：使用 GetAllStoriesRequest（你终端代码已验证）
+    # 3) 备用：GetAllStoriesRequest（只返回当前账号可见的故事）
     try:
         from telethon.tl.functions.stories import GetAllStoriesRequest
         all_stories = await client(GetAllStoriesRequest())
         if all_stories and hasattr(all_stories, "peer_stories"):
+            wanted = _bare_chat_id(source_id)
             for peer_story in all_stories.peer_stories:
-                # 比较 peer id
-                peer_id = getattr(peer_story.peer, "user_id", None) or getattr(peer_story.peer, "channel_id", None)
-                if peer_id and int(peer_id) == int(_bare_chat_id(source_id)):
-                    # 关键：peer_story.stories 才是 StoryItem 列表
+                pid = getattr(peer_story.peer, "user_id", None) or getattr(peer_story.peer, "channel_id", None)
+                if pid and int(pid) == int(wanted):
                     if hasattr(peer_story, "stories"):
-                        stories = list(peer_story.stories)
-                    break
+                        return peer_input, list(peer_story.stories)
     except Exception as exc:
-        logger.warning("GetAllStoriesRequest failed for source %s: %s", source_id, exc)
+        logger.debug("GetAllStoriesRequest fallback failed: %s", exc)
 
-    # 方法2：备用，使用 GetPeerStoriesRequest 并正确提取 .stories
-    if not stories:
-        try:
-            from telethon.tl.functions.stories import GetPeerStoriesRequest
-            peer_stories = await client(GetPeerStoriesRequest(peer=peer_input))
-            if hasattr(peer_stories, "stories"):
-                stories = list(peer_stories.stories)
-            elif hasattr(peer_stories, "__iter__"):
-                stories = list(peer_stories)
-        except Exception as exc:
-            logger.debug("GetPeerStoriesRequest fallback failed: %s", exc)
-
-    return peer_input, stories
+    return peer_input, []
 
 async def _story_save_now(uid: int, source_id):
     session = extra_session_of_user(uid)
@@ -2833,6 +2832,7 @@ async def _story_save_now(uid: int, source_id):
 # story_fetch_v3_patched
 # story_fetch_final_patched
 # story_fetch_and_buttons_final_patched
+# story_peer_type_fixed
 def extra_gate_button_label() -> str:
     return "ذخیره و دستورها (همه): " + ("روشن ✅" if extra_feature_enabled() else "خاموش ⛔")
 
