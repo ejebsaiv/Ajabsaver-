@@ -8740,14 +8740,18 @@ async def start_remote_bot():
             return
         await safe_callback_answer(callback)
         text = await format_admin_history()
-        await safe_edit_message(
-            callback.message,
-            text,
-            reply_markup=neutral_keyboard([
-                [('بروزرسانی', 'admin_history')],
-                [('مدیریت', 'admin')],
-            ]),
-        )
+        try:
+            await safe_edit_message(
+                callback.message,
+                text,
+                reply_markup=neutral_keyboard([
+                    [('بروزرسانی', 'admin_history')],
+                    [('مدیریت', 'admin')],
+                ]),
+            )
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
 
     @dp.callback_query(F.data == "admin_logs")
     async def admin_logs_callback(callback: CallbackQuery):
@@ -8758,14 +8762,18 @@ async def start_remote_bot():
         lines = await admin_log_lines(35)
         body = "\n".join(lines)
         text = "🧾 <b>گزارش‌های اخیر</b>\n━━━━━━━━━━━━━━━━━━\n<pre>" + body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") + "</pre>"
-        await safe_edit_message(
-            callback.message,
-            text[:4000],
-            reply_markup=neutral_keyboard([
-                [('بروزرسانی', 'admin_logs')],
-                [('مدیریت', 'admin')],
-            ]),
-        )
+        try:
+            await safe_edit_message(
+                callback.message,
+                text[:4000],
+                reply_markup=neutral_keyboard([
+                    [('بروزرسانی', 'admin_logs')],
+                    [('مدیریت', 'admin')],
+                ]),
+            )
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                raise
 
     @dp.callback_query(F.data == "admin_vault")
     async def admin_vault_callback(callback: CallbackQuery):
