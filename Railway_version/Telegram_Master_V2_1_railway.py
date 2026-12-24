@@ -3245,18 +3245,22 @@ async def extra_send_admin_channel_via_bot(channel: str, file_path: str, caption
 
 async def extra_send_personal_copy(client, owner_id, destination: str, file_path: str, caption: str, channel: str = "") -> None:
     """Personal copy: Saved Messages, remote bot, or a selected private channel."""
-    if destination == "bot" and _extra_remote_bot is not None and owner_id is not None:
-        try:
-            from aiogram.types import FSInputFile
-            await _extra_remote_bot.send_document(
-                chat_id=int(owner_id),
-                document=FSInputFile(file_path),
-                caption=caption,
-                parse_mode=None,
-            )
-            return
-        except Exception as exc:
-            logger.warning("Extra save: delivery through the bot failed (%s); using Saved Messages.", exc)
+    destination = str(destination or "").strip()
+    if destination == "bot":
+        if _extra_remote_bot is not None and owner_id is not None:
+            try:
+                from aiogram.types import FSInputFile
+                await _extra_remote_bot.send_document(
+                    chat_id=int(owner_id),
+                    document=FSInputFile(file_path),
+                    caption=caption,
+                    parse_mode=None,
+                )
+                return
+            except Exception as exc:
+                logger.warning("Extra save: delivery through the bot failed (%s); falling back to Saved Messages.", exc)
+        else:
+            logger.warning("Extra save: remote bot not configured or owner_id missing; falling back to Saved Messages.")
     if destination == "channel":
         ch = str(channel or "").strip()
         if ch:
@@ -3266,6 +3270,10 @@ async def extra_send_personal_copy(client, owner_id, destination: str, file_path
                 return
             except Exception as exc:
                 logger.warning("Extra save: channel delivery failed (%s); falling back to Saved Messages.", exc)
+        else:
+            logger.warning("Extra save: destination is 'channel' but channel is empty; falling back to Saved Messages.")
+    if destination not in ("bot", "channel", "saved", ""):
+        logger.warning("Extra save: destination=%r invalid; falling back to Saved Messages.", destination)
     await client.send_file("me", file_path, caption=caption, force_document=False)
     logger.info("Personal copy sent to Saved Messages")
 
@@ -4278,7 +4286,7 @@ def _ex_menu_screen(uid: int):
         [_ex_button("حذف خودکار: " + ("روشن" if user["auto_delete_command"] else "خاموش") + " (تغییر)", "ex:autodel", "success" if user["auto_delete_command"] else "danger")],
         [
             _ex_button("دستورهای سفارشی", "ex:cmds"),
-            _ex_button("سکرت چت", "sc:menu"),
+            _ex_button("سکرت چت", "sc:menu_v3"),
         ],
         [
             _ex_button("ذخیره خودکار چت‌ها", "ex:chats"),
@@ -9433,7 +9441,7 @@ async def start_remote_bot():
             return
         # رفتار قبلی: پیام «سکرت چت غیرفعال»
         await message.answer(
-            "ساخت سکرت چت از داخل ربات غیرفعال است. فقط سکرت چت‌هایی که دیگران با اکانت‌های شما بسازند اینجا مدیریت می‌شوند.",
+            "عملیات برای این مرحله تعریف نشده است.",
             reply_markup=ReplyKeyboardRemove(),
         )
 
