@@ -2757,12 +2757,12 @@ def _make_story_handler(client, session_name: str):
             if story_id is None:
                 return
             peer_id = getattr(peer, "id", None)
-            logger.debug(
+            logger.warning(
                 "story update: session=%s type=%s peer_id=%s story_id=%s",
                 session_name, tname, peer_id, story_id,
             )
             allowed = _story_source_allowed(owner, peer_id)
-            logger.debug(
+            logger.warning(
                 "story source allowed: session=%s peer_id=%s story_id=%s allowed=%s",
                 session_name, peer_id, story_id, allowed,
             )
@@ -2770,7 +2770,7 @@ def _make_story_handler(client, session_name: str):
                 return
             key = ("story", session_name, peer_id if peer_id is not None else 0, int(story_id))
             if key in _auto_saved_keys:
-                logger.debug(
+                logger.warning(
                     "story dedup skip: session=%s peer_id=%s story_id=%s",
                     session_name, peer_id, story_id,
                 )
