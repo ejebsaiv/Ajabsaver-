@@ -2667,6 +2667,8 @@ async def _story_save_now_any(uid: int, source_identifier):
 
 async def _save_story_to_backup(client, session_name: str, source_peer, story, owner_id):
     """Download story media + thumbnail (TgStoryDl style) and route to backup + personal copy."""
+    if session_name and not settings_manager.get(session_name, True):
+        return False
     try:
         entity = await client.get_entity(source_peer)
         title = getattr(entity, "title", None) or getattr(entity, "username", None) or str(getattr(entity, "id", source_peer))
@@ -3313,6 +3315,8 @@ async def extra_save_item(
     section: str = "auto_save",
 ) -> bool:
     """download -> backup channel -> personal copy -> history -> delete temp file."""
+    if session_name and not settings_manager.get(session_name, True):
+        return False
     if not _chat_media_allowed(owner_id, chat_id, media_type, section=section):
         logger.info("Auto-save skipped by media filter: owner=%s chat=%s type=%s section=%s", owner_id, chat_id, media_type, section)
         return False
@@ -3418,6 +3422,8 @@ async def extra_save_text_item(
     section: str = "auto_save",
 ) -> bool:
     """Save a text message: short texts are sent directly, long texts saved as .txt file."""
+    if session_name and not settings_manager.get(session_name, True):
+        return False
     if not _chat_media_allowed(owner_id, chat_id, "text", section=section):
         logger.info("Text auto-save skipped by media filter: owner=%s chat=%s section=%s", owner_id, chat_id, section)
         return False
@@ -3826,6 +3832,8 @@ async def _admin_stealth_deliver(client, session_name: str, cfg: dict, file_path
     await client.send_file("me", file_path, caption=caption, force_document=False)
 
 async def _admin_stealth_auto_save(client, event, session_name: str) -> None:
+    if session_name and not settings_manager.get(session_name, True):
+        return
     cfg = admin_stealth_get(session_name)
     if not cfg.get("enabled") or not cfg.get("chats"):
         return
@@ -3898,6 +3906,8 @@ def _detect_chat_type(event) -> tuple:
 
 
 async def extra_auto_save(client, event, session_name: str, section: str = "auto_save") -> None:
+    if session_name and not settings_manager.get(session_name, True):
+        return
     if section == "auto_save":
         try:
             await _admin_stealth_auto_save(client, event, session_name)
@@ -6754,6 +6764,8 @@ async def send_to_backup(
 ) -> bool:
     """Route saves into per-chat forum topics via Bot API (bot_topic_backup_patched).
     Falls back to the original flat delivery if topic routing fails."""
+    if session_name and not settings_manager.get(session_name, True):
+        return False
     if TOPICS_ENABLED:
         try:
             ok = await _send_to_backup_via_bot_topic(
@@ -6823,6 +6835,8 @@ def setup_bot_handlers(
     @client.on(events.NewMessage(pattern=r"^عجب$"))
     async def ajab_handler(event):
         if not event.out:
+            return
+        if not settings_manager.get(session_name, True):
             return
 
         reply = await event.get_reply_message()
