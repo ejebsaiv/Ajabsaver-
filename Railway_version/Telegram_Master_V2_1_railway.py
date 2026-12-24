@@ -2691,7 +2691,7 @@ async def _save_story_to_backup(client, session_name: str, source_peer, story, o
             pass
 
         if not file_path:
-            logger.error("Story media download returned no file for %s", source_id)
+            logger.error("Story media download returned no file for %s", source_peer)
             return False
 
         # attributes از document (برای حفظ نوع فایل در ارسال)
@@ -2706,7 +2706,7 @@ async def _save_story_to_backup(client, session_name: str, source_peer, story, o
         ok = await extra_save_item(
             client,
             owner_id,
-            "saved",
+            "auto_save_stories",
             session_name=session_name,
             chat_id=chat_id,
             media=media,
@@ -9422,6 +9422,33 @@ async def start_remote_bot():
                 pass
             notice = f"✅ {len(added)} منبع اضافه شد: " + ", ".join(added[:5]) if added else "ℹ منبع جدیدی اضافه نشد."
             text, markup = _ex_stories_screen(uid, notice)
+            await bot.send_message(uid, text, reply_markup=markup)
+            return
+        if pstate and pstate.get("step") == "story_manual_any":
+            shared = message.users_shared
+            users = list(getattr(shared, "users", None) or []) if shared else []
+            if not users:
+                await message.answer("⚠ کاربری انتخاب نشد.", reply_markup=_ex_cancel_markup())
+                return
+            saved_total = 0
+            for u in users:
+                cid = getattr(u, "user_id", None)
+                if not cid:
+                    continue
+                try:
+                    status, saved = await _story_save_now_any(uid, int(cid))
+                    if status == "ok":
+                        saved_total += saved
+                except Exception as exc:
+                    logger.warning("story_manual_any users_shared failed for %s: %s", cid, exc)
+            _prompt_state.pop(uid, None)
+            try:
+                from aiogram.types import ReplyKeyboardRemove
+                await message.answer("✅ انجام شد.", reply_markup=ReplyKeyboardRemove())
+            except Exception:
+                pass
+            msg = f"✅ {saved_total} استوری ذخیره شد." if saved_total else "ℹ استوری فعالی برای این منابع پیدا نشد."
+            text, markup = _ex_stories_screen(uid, msg)
             await bot.send_message(uid, text, reply_markup=markup)
             return
         if pstate and pstate.get("step") == "chat_ref":
