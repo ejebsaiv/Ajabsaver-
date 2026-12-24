@@ -2585,7 +2585,7 @@ def _story_add_keyboard():
 
 def _ex_stories_screen(uid: int, notice: str = ""):
     auto = extra_user_get(uid).get("auto_save_stories") or {"sources": [], "destination": "saved", "destination_channel": ""}
-    lines = [notice] if notice else []
+    lines = [_html.escape(notice)] if notice else []
     dest_label = DEST_LABELS.get(auto.get("destination", "saved"), DEST_LABELS["saved"])
     if auto.get("destination") == "channel" and not auto.get("destination_channel"):
         dest_label += " (تنظیم نشده)"
